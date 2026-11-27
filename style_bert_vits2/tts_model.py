@@ -66,6 +66,7 @@ class TTSModel:
         model_path: Path,
         config_path: Path | HyperParameters,
         style_vec_path: Path | NDArray[Any],
+        *,
         device: str = "cpu",
         onnx_providers: Sequence[str | tuple[str, dict[str, Any]]] = [("CPUExecutionProvider", {"arena_extend_strategy": "kSameAsRequested"})],
         cpu_num_threads: int | None = None,
@@ -476,6 +477,7 @@ class TTSModel:
     def infer(
         self,
         text: str,
+        *,
         language: Languages = Languages.JP,
         speaker_id: int = 0,
         reference_audio_path: str | None = None,
@@ -744,6 +746,7 @@ class TTSModelHolder:
     def __init__(
         self,
         model_root_dir: Path,
+        *,
         device: str,
         onnx_providers: Sequence[str | tuple[str, dict[str, Any]]],
         ignore_onnx: bool = False,

@@ -95,6 +95,8 @@ if __name__ == "__main__":
     from style_bert_vits2.utils.paths import get_paths_config
 
     paths_config = get_paths_config()
-    model_holder = TTSModelHolder(paths_config.assets_root, "cpu", "", ignore_onnx=True)
+    model_holder = TTSModelHolder(
+        paths_config.assets_root, device="cpu", onnx_providers="", ignore_onnx=True
+    )
     app = create_onnx_app(model_holder)
     app.launch(inbrowser=True)

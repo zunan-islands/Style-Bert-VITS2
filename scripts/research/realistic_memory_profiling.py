@@ -224,7 +224,7 @@ def simulate_production_usage(
     # TTSモデルホルダーを初期化
     model_holder = TTSModelHolder(
         get_paths_config().assets_root,
-        device,
+        device=device,
         onnx_providers=[],
         ignore_onnx=True,
         use_fp16=use_fp16,

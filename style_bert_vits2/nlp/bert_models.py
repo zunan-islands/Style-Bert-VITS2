@@ -51,6 +51,7 @@ __loaded_tokenizers: dict[
 
 def load_model(
     language: Languages,
+    *,
     pretrained_model_name_or_path: str | None = None,
     device_map: str
     | dict[str, int | str | torch.device]
@@ -193,6 +194,7 @@ def load_model(
 
 def load_tokenizer(
     language: Languages,
+    *,
     pretrained_model_name_or_path: str | None = None,
     cache_dir: str | None = None,
     revision: str = "main",

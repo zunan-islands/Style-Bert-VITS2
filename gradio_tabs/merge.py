@@ -907,7 +907,7 @@ def simple_tts(
     config_path = assets_root / model_name / "config.json"
     style_vec_path = assets_root / model_name / "style_vectors.npy"
 
-    model = TTSModel(model_path, config_path, style_vec_path, device)
+    model = TTSModel(model_path, config_path, style_vec_path, device=device)
 
     return (
         "Success: 音声を生成しました。",
@@ -1125,8 +1125,8 @@ def create_merge_app(model_holder: TTSModelHolder) -> gr.Blocks:
     # ONNX モデルが混じらないよう、渡された TTSModelHolder のインスタンス変数を使って TTSModelHolder を作り直す
     model_holder = TTSModelHolder(
         model_holder.root_dir,
-        model_holder.device,
-        model_holder.onnx_providers,
+        device=model_holder.device,
+        onnx_providers=model_holder.onnx_providers,
         ignore_onnx=True,
     )
 
@@ -1708,7 +1708,10 @@ def create_merge_app(model_holder: TTSModelHolder) -> gr.Blocks:
 if __name__ == "__main__":
     device = "cuda" if torch.cuda.is_available() else "cpu"
     model_holder = TTSModelHolder(
-        assets_root, device, torch_device_to_onnx_providers(device), ignore_onnx=True
+        assets_root,
+        device=device,
+        onnx_providers=torch_device_to_onnx_providers(device),
+        ignore_onnx=True,
     )
     app = create_merge_app(model_holder)
     app.launch(inbrowser=True)

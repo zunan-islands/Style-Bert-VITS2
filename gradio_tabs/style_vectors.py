@@ -98,7 +98,7 @@ def run_style_strength_tts(
 
     # 試聴のたびに新しいモデルを作成するため、メモリリークを防ぐために
     # 推論完了後に必ずアンロードする
-    model = TTSModel(model_path, config_path, style_vec_path, device)
+    model = TTSModel(model_path, config_path, style_vec_path, device=device)
     try:
         result = model.infer(text, style=style_name, style_weight=style_weight)
         return "Success: 音声を生成しました。", result

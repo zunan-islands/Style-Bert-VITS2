@@ -252,8 +252,12 @@ def test_english_tokenizer_loads_from_sentencepiece_without_tokenizer_json(
     shutil.copy(DEFAULT_BERT_MODEL_PATHS[Languages.EN] / "spm.model", model_path)
 
     for tokenizer in [
-        bert_models.load_tokenizer(Languages.EN, str(model_path)),
-        onnx_bert_models.load_tokenizer(Languages.EN, str(model_path)),
+        bert_models.load_tokenizer(
+            Languages.EN, pretrained_model_name_or_path=str(model_path)
+        ),
+        onnx_bert_models.load_tokenizer(
+            Languages.EN, pretrained_model_name_or_path=str(model_path)
+        ),
     ]:
         encoded = tokenizer("ＡＢＣ１２３ fullwidth", return_token_type_ids=True)
         assert encoded.input_ids == [1, 6783, 17319, 540, 29978, 2]

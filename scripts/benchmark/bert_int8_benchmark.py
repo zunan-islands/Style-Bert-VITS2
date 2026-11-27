@@ -256,7 +256,7 @@ def run_benchmark(
     # モデルホルダーを初期化
     model_holder = TTSModelHolder(
         get_paths_config().assets_root,
-        device,
+        device=device,
         onnx_providers=[],
         ignore_onnx=True,
         use_fp16=True,  # TTS モデルは FP16 で実行

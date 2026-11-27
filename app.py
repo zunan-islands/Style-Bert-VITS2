@@ -39,8 +39,8 @@ if device == "cuda" and not torch.cuda.is_available():
 paths_config = get_paths_config()
 model_holder = TTSModelHolder(
     paths_config.assets_root,
-    device,
-    torch_device_to_onnx_providers(device),
+    device=device,
+    onnx_providers=torch_device_to_onnx_providers(device),
     ignore_onnx=False,
 )
 

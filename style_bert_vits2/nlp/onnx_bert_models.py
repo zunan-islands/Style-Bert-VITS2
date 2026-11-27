@@ -43,6 +43,7 @@ __loaded_tokenizers: dict[
 
 def load_model(
     language: Languages,
+    *,
     pretrained_model_name_or_path: str | None = None,
     onnx_providers: Sequence[str | tuple[str, dict[str, Any]]] = [("CPUExecutionProvider", {"arena_extend_strategy": "kSameAsRequested"})],
     cpu_num_threads: int | None = None,
@@ -158,6 +159,7 @@ def load_model(
 
 def load_tokenizer(
     language: Languages,
+    *,
     pretrained_model_name_or_path: str | None = None,
     cache_dir: str | None = None,
     revision: str = "main",

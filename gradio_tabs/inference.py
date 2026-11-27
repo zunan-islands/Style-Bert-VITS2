@@ -737,8 +737,8 @@ if __name__ == "__main__":
     paths_config = get_paths_config()
     model_holder = TTSModelHolder(
         paths_config.assets_root,
-        device,
-        torch_device_to_onnx_providers(device),
+        device=device,
+        onnx_providers=torch_device_to_onnx_providers(device),
     )
     app = create_inference_app(model_holder)
     app.launch(inbrowser=True)

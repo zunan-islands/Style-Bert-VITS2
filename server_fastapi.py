@@ -128,7 +128,7 @@ if __name__ == "__main__":
 
     model_dir = Path(args.dir)
     model_holder = TTSModelHolder(
-        model_dir, device, torch_device_to_onnx_providers(device)
+        model_dir, device=device, onnx_providers=torch_device_to_onnx_providers(device)
     )
     if len(model_holder.model_names) == 0:
         logger.error(f"Models not found in {model_dir}.")
