@@ -68,6 +68,7 @@ class TTSModel:
         style_vec_path: Path | NDArray[Any],
         device: str = "cpu",
         onnx_providers: Sequence[str | tuple[str, dict[str, Any]]] = [("CPUExecutionProvider", {"arena_extend_strategy": "kSameAsRequested"})],
+        cpu_num_threads: int | None = None,
         use_fp16: bool = False,
     ) -> None:  # fmt: skip
         """
@@ -80,12 +81,14 @@ class TTSModel:
             style_vec_path (Path | NDArray[Any]): スタイルベクトル (style_vectors.npy) のパス (直接 NDArray を指定することも可能)
             device (str): PyTorch 推論での音声合成時に利用するデバイス (cpu, cuda, mps など)
             onnx_providers (list[str | tuple[str, dict[str, Any]]]): ONNX 推論で利用する ExecutionProvider (CPUExecutionProvider, CUDAExecutionProvider など)
+            cpu_num_threads (int | None): ONNX 推論で 1 つの演算に使う CPU スレッド数 (指定しない場合は ONNX Runtime の既定値が利用される)
             use_fp16 (bool): FP16 で推論を行うかどうか (ONNX 推論時は無視される)
         """
 
         self.model_path: Path = model_path
         self.device: str = device
         self.onnx_providers: Sequence[str | tuple[str, dict[str, Any]]] = onnx_providers  # fmt: skip
+        self.cpu_num_threads: int | None = cpu_num_threads
         self.use_fp16: bool = use_fp16
 
         # ONNX 形式のモデルかどうか
@@ -235,6 +238,9 @@ class TTSModel:
             ## 本来は log_severity_level = 3 だけで効くはずだが、なぜか CUDA 系のログが抑制できないので set_default_logger_severity() も呼び出している
             sess_options.log_severity_level = 3
             onnxruntime.set_default_logger_severity(3)
+            ## 1 台のマシンで複数のプロセスを動かす場合などに備え、指定された場合のみ CPU スレッド数を制限する
+            if self.cpu_num_threads is not None:
+                sess_options.intra_op_num_threads = self.cpu_num_threads
 
             # ONNX モデルをロードし、推論セッションを初期化
             self.onnx_session = onnxruntime.InferenceSession(

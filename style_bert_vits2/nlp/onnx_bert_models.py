@@ -45,6 +45,7 @@ def load_model(
     language: Languages,
     pretrained_model_name_or_path: str | None = None,
     onnx_providers: Sequence[str | tuple[str, dict[str, Any]]] = [("CPUExecutionProvider", {"arena_extend_strategy": "kSameAsRequested"})],
+    cpu_num_threads: int | None = None,
     cache_dir: str | None = None,
     revision: str = "main",
     enable_cpu_mem_arena: bool | None = None,
@@ -64,6 +65,7 @@ def load_model(
         language (Languages): ロードする学習済みモデルの対象言語
         pretrained_model_name_or_path (str | None): ロードする学習済みモデルの名前またはパス。指定しない場合はデフォルトのパスが利用される (デフォルト: None)
         onnx_providers (list[str]): ONNX 推論で利用する ExecutionProvider (CPUExecutionProvider, CUDAExecutionProvider など)
+        cpu_num_threads (int | None): 1 つの演算に使う CPU スレッド数。指定しない場合は ONNX Runtime の既定値が利用される (デフォルト: None)
         cache_dir (str | None): モデルのキャッシュディレクトリ。指定しない場合はデフォルトのキャッシュディレクトリが利用される (デフォルト: None)
         revision (str): モデルの Hugging Face 上の Git リビジョン。指定しない場合は最新の main ブランチの内容が利用される (デフォルト: None)
         enable_cpu_mem_arena (bool | None): CPU 推論時にもメモリアリーナを有効化するかどうか。デフォルトでは GPU 推論時のみ有効化される (デフォルト: None)
@@ -136,6 +138,9 @@ def load_model(
     ## 明示的に enable_cpu_mem_arena が指定されていない場合は、推論セッションが CPUExecutionProvider の場合のみメモリアリーナを無効化する
     elif first_provider_name == "CPUExecutionProvider":
         sess_options.enable_cpu_mem_arena = False
+    ## 1 台のマシンで複数のプロセスを動かす場合などに備え、指定された場合のみ CPU スレッド数を制限する
+    if cpu_num_threads is not None:
+        sess_options.intra_op_num_threads = cpu_num_threads
 
     # BERT モデルをロードし、辞書に格納して返す
     start_time = time.time()
