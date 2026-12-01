@@ -1,6 +1,6 @@
 import re
 import sys
-from typing import TypedDict
+from collections.abc import Sequence
 
 import pyopenjtalk
 from pyopenjtalk import NJDFeature, OpenJTalk
@@ -174,21 +174,11 @@ def g2p(
     # word2ph は厳密な解答は不可能なので（「今日」「眼鏡」等の熟字訓が存在）、
     # Bert-VITS2 では、単語単位の分割を使って、単語の文字ごとにだいたい均等に音素を分配する
 
-    # sep_text から、各単語を1文字1文字分割して、文字のリスト（のリスト）を作る
-    sep_tokenized: list[list[str]] = []
-    for i in sep_text:
-        if i not in PUNCTUATIONS:
-            sep_tokenized.append(
-                bert_models.load_tokenizer(Languages.JP).tokenize(i)
-            )  # ここでおそらく`i`が文字単位に分割される
-        else:
-            sep_tokenized.append([i])
-
-    # 各単語について、音素の数と文字の数を比較して、均等っぽく分配する
+    # sep_text から各単語の BERT トークン数を算出し、音素を語内の文字へ均等っぽく分配する
+    word_token_counts = count_word_tokens(sep_text, use_nanairo=False)
     word2ph = []
-    for token, phoneme in zip(sep_tokenized, sep_phonemes):
+    for word_len, phoneme in zip(word_token_counts, sep_phonemes):
         phone_len = len(phoneme)
-        word_len = len(token)
         word2ph += __distribute_phone(phone_len, word_len)
 
     # 最初と最後に `_` 記号を追加、アクセントは 0（低）、word2ph もそれに合わせて追加
@@ -345,272 +335,368 @@ def text_to_sep_kata(
     return sep_text, sep_kata, sep_kata_with_joshi
 
 
+def count_word_tokens(
+    sep_text: Sequence[str],
+    *,
+    use_nanairo: bool = False,
+) -> list[int]:
+    """
+    単語単位の文字列リストについて、各語が BERT トークナイザ上で何トークンに対応するかを集計する。
+
+    Args:
+        sep_text (Sequence[str]): 単語単位の文字列リスト
+        use_nanairo (bool): True の場合、Nanairo 専用の絵文字記号を 1 トークンとして扱う (デフォルト: False)
+
+    Returns:
+        list[int]: 各語に対応するトークン数のリスト
+    """
+
+    token_counts: list[int] = []
+    tokenizer = None
+    for word in sep_text:
+        if word in PUNCTUATIONS or (
+            use_nanairo is True and is_nanairo_emoji_symbol(word) is True
+        ):
+            token_counts.append(1)
+        else:
+            if tokenizer is None:
+                tokenizer = bert_models.load_tokenizer(Languages.JP)
+            token_counts.append(len(tokenizer.tokenize(word)))
+    return token_counts
+
+
+def is_symbol_phone(phone: str) -> bool:
+    """
+    音素が句読点記号または Nanairo 専用の絵文字記号であるかを判定する。
+
+    Args:
+        phone (str): 判定対象の音素または記号
+
+    Returns:
+        bool: 句読点記号または Nanairo 専用の絵文字記号であれば True、通常の音素であれば False
+    """
+
+    return phone in PUNCTUATIONS or is_nanairo_emoji_symbol(phone) is True
+
+
 def adjust_word2ph(
     word2ph: list[int],
     generated_phone: list[str],
     given_phone: list[str],
+    *,
+    word_token_counts: Sequence[int] | None = None,
 ) -> list[int]:
     """
-    `g2p()` で得られた `word2ph` を、generated_phone と given_phone の差分情報を使っていい感じに調整する。
-    generated_phone は正規化された読み上げテキストから生成された読みの情報だが、
-    given_phone で 同じ読み上げテキストに異なる読みが与えられた場合、正規化された読み上げテキストの各文字に
-    音素が何文字割り当てられるかを示す word2ph の合計値が given_phone の長さ (音素数) と一致しなくなりうる
-    そこで generated_phone と given_phone の差分を取り変更箇所に対応する word2ph の要素の値だけを増減させ、
-    アクセントへの影響を最低限に抑えつつ word2ph の合計値を given_phone の長さ (音素数) に一致させる。
+    `g2p()` で得られた `word2ph` を、`generated_phone` と `given_phone` の系列アライメント結果に基づいて再配分する。
+    各生成音素が属する語を基準に重み付き編集距離で `given_phone` を語単位へ射影し、
+    各語に集まった音素数を学習時の `g2p()` と同じ `__distribute_phone()` で語内の文字へ配り直す。
+    音素が削除された語には 0 を割り当て、下流の BERT 特徴量展開と音素列長の整合を保つ。
 
     Args:
-        word2ph (list[int]): 正規化済みテキストの各文字に音素が何個割り当てられるかを表すリスト
-        generated_phone (list[str]): 生成された音素のリスト
-        given_phone (list[str]): 与えられた音素のリスト
+        word2ph (list[int]): 正規化済みテキストの各文字に音素が何個割り当てられるかを表すリスト (前後ダミー要素込み)
+        generated_phone (list[str]): 生成された音素のリスト (前後ダミー要素込み)
+        given_phone (list[str]): 与えられた音素のリスト (前後ダミー要素込み)
+        word_token_counts (Sequence[int] | None): `sep_text` の各語に対応するトークン数のリスト (未指定時は 1 文字を 1 語として扱う)
 
     Returns:
-        list[int]: 修正された word2ph のリスト
+        list[int]: `given_phone` の長さと合計が一致するよう再配分された `word2ph` のリスト
     """
 
-    # word2ph・generated_phone・given_phone 全ての先頭と末尾にダミー要素が入っているので、処理の都合上それらを削除
-    # word2ph は先頭と末尾に 1 が入っている (返す際に再度追加する)
-    word2ph = word2ph[1:-1]
-    generated_phone = generated_phone[1:-1]
-    given_phone = given_phone[1:-1]
-
-    class DiffDetail(TypedDict):
-        begin_index: int
-        end_index: int
-        value: list[str]
-
-    class Diff(TypedDict):
-        generated: DiffDetail
-        given: DiffDetail
-
-    def extract_differences(
-        generated_phone: list[str], given_phone: list[str]
-    ) -> list[Diff]:
+    def align_phone_block_dp(
+        gen_block: Sequence[str],
+        giv_block: Sequence[str],
+        gen_offset: int,
+        giv_offset: int,
+    ) -> list[tuple[str, int | None, int | None]]:
         """
-        最長共通部分列を基にして、二つのリストの異なる部分を抽出する。
+        重み付き編集距離 DP で差分区間をアライメントし、左から右への操作列を返す。
+        記号・絵文字と通常音素の異種置換コストを削除と挿入の合計 (2) より高く設定し、
+        記号の削除と通常音素の置換を明確に分離する。
+        セル数が上限を超える極端な長文では対角線周囲の帯域付き DP に自動で切り替え、
+        バックトラック表を 1 セル 1 バイトで保持することで計算時間とメモリ消費を抑える。
+
+        Args:
+            gen_block (Sequence[str]): 差分区間の生成音素列
+            giv_block (Sequence[str]): 差分区間の指定音素列
+            gen_offset (int): `inner_generated_phone` における `gen_block` の開始位置
+            giv_offset (int): `inner_given_phone` における `giv_block` の開始位置
+
+        Returns:
+            list[tuple[str, int | None, int | None]]: `(op_kind, gen_idx, giv_idx)` の操作列
         """
 
-        def longest_common_subsequence(
-            X: list[str], Y: list[str]
-        ) -> list[tuple[int, int]]:
-            """
-            二つのリストの最長共通部分列のインデックスのペアを返す。
-            """
-            m, n = len(X), len(Y)
-            L = [[0] * (n + 1) for _ in range(m + 1)]
-            # LCS の長さを構築
-            for i in range(1, m + 1):
-                for j in range(1, n + 1):
-                    if X[i - 1] == Y[j - 1]:
-                        L[i][j] = L[i - 1][j - 1] + 1
-                    else:
-                        L[i][j] = max(L[i - 1][j], L[i][j - 1])
-            # LCS を逆方向にトレースしてインデックスのペアを取得
-            index_pairs = []
-            i, j = m, n
-            while i > 0 and j > 0:
-                if X[i - 1] == Y[j - 1]:
-                    index_pairs.append((i - 1, j - 1))
-                    i -= 1
-                    j -= 1
-                elif L[i - 1][j] >= L[i][j - 1]:
-                    i -= 1
-                else:
-                    j -= 1
-            index_pairs.reverse()
-            return index_pairs
+        MAX_DP_CELLS = 400_000
+        MIN_DP_HALF_BAND = 32
+        DP_INF = 10**9
+        OP_MATCH = 0
+        OP_INS = 1
+        OP_DEL = 2
+        OP_SUB = 3
 
-        differences = []
-        common_indices = longest_common_subsequence(generated_phone, given_phone)
-        prev_x, prev_y = -1, -1
+        n = len(gen_block)
+        m = len(giv_block)
+        gen_is_symbol = [is_symbol_phone(phone) for phone in gen_block]
+        giv_is_symbol = [is_symbol_phone(phone) for phone in giv_block]
 
-        # 共通部分のインデックスを基にして差分を抽出
-        for x, y in common_indices:
-            diff_X = {
-                "begin_index": prev_x + 1,
-                "end_index": x,
-                "value": generated_phone[prev_x + 1 : x],
-            }
-            diff_Y = {
-                "begin_index": prev_y + 1,
-                "end_index": y,
-                "value": given_phone[prev_y + 1 : y],
-            }
-            if diff_X or diff_Y:
-                differences.append({"generated": diff_X, "given": diff_Y})
-            prev_x, prev_y = x, y
-        # 最後の非共通部分を追加
-        if prev_x < len(generated_phone) - 1 or prev_y < len(given_phone) - 1:
-            differences.append(
-                {
-                    "generated": {
-                        "begin_index": prev_x + 1,
-                        "end_index": len(generated_phone) - 1,
-                        "value": generated_phone[prev_x + 1 : len(generated_phone) - 1],
-                    },
-                    "given": {
-                        "begin_index": prev_y + 1,
-                        "end_index": len(given_phone) - 1,
-                        "value": given_phone[prev_y + 1 : len(given_phone) - 1],
-                    },
-                }
-            )
-        # generated.value と given.value の両方が空の要素を diffrences から削除
-        for diff in differences[:]:
-            if (
-                len(diff["generated"]["value"]) == 0
-                and len(diff["given"]["value"]) == 0
-            ):
-                differences.remove(diff)
-
-        return differences
-
-    # 二つのリストの差分を抽出
-    differences = extract_differences(generated_phone, given_phone)
-
-    # word2ph をもとにして新しく作る word2ph のリスト
-    ## 長さは word2ph と同じだが、中身は 0 で初期化されている
-    adjusted_word2ph: list[int] = [0] * len(word2ph)
-    # 現在処理中の generated_phone のインデックス
-    current_generated_index = 0
-
-    # word2ph の要素数 (=正規化された読み上げテキストの文字数) を維持しながら、差分情報を使って word2ph を修正
-    ## 音素数が generated_phone と given_phone で異なる場合にこの adjust_word2ph() が呼び出される
-    ## word2ph は正規化された読み上げテキストの文字数に対応しているので、要素数はそのまま given_phone で増減した音素数に合わせて各要素の値を増減する
-    for word2ph_element_index, word2ph_element in enumerate(word2ph):
-        # ここの word2ph_element は、正規化された読み上げテキストの各文字に割り当てられる音素の数を示す
-        # 例えば word2ph_element が 2 ならば、その文字には 2 つの音素 (例: "k", "a") が割り当てられる
-        # 音素の数だけループを回す
-        for _ in range(word2ph_element):
-            # difference の中に 処理中の generated_phone から始まる差分があるかどうかを確認
-            current_diff: Diff | None = None
-            for diff in differences:
-                if diff["generated"]["begin_index"] == current_generated_index:
-                    current_diff = diff
-                    break
-            # current_diff が None でない場合、generated_phone から始まる差分がある
-            if current_diff is not None:
-                # generated から given で変わった音素数の差分を取得 (2増えた場合は +2 だし、2減った場合は -2)
-                diff_in_phonemes = \
-                    len(current_diff["given"]["value"]) - len(current_diff["generated"]["value"])  # fmt: skip
-                # adjusted_word2ph[(読み上げテキストの各文字のインデックス)] に上記差分を反映
-                adjusted_word2ph[word2ph_element_index] += diff_in_phonemes
-            # adjusted_word2ph[(読み上げテキストの各文字のインデックス)] に処理が完了した分の音素として 1 を加える
-            adjusted_word2ph[word2ph_element_index] += 1
-            # 処理中の generated_phone のインデックスを進める
-            current_generated_index += 1
-
-    # generated_phone から given_phone の間で音素が減った場合 (例: a, sh, i, t, a -> a, s, u) 、
-    # adjusted_word2ph の要素の値が 1 未満になることがあるので、1 になるように値を増やす
-    ## この時、adjusted_word2ph に記録されている音素数の合計を変えないために、
-    ## 値を 1 にした分だけ右隣の要素から増やした分の差分を差し引く
-    for adjusted_word2ph_element_index, adjusted_word2ph_element in enumerate(adjusted_word2ph):  # fmt: skip
-        # もし現在の要素が 1 未満ならば
-        if adjusted_word2ph_element < 1:
-            # 値を 1 にするためにどれだけ足せばいいかを計算
-            diff = 1 - adjusted_word2ph_element
-            # adjusted_word2ph[(読み上げテキストの各文字のインデックス)] を 1 にする
-            # これにより、当該文字に最低ラインとして 1 つの音素が割り当てられる
-            adjusted_word2ph[adjusted_word2ph_element_index] = 1
-            # 次の要素のうち、一番近くてかつ 1 以上の要素から diff を引く
-            # この時、diff を引いた結果引いた要素が 1 未満になる場合は、その要素の次の要素の中から一番近くてかつ 1 以上の要素から引く
-            # 上記を繰り返していって、diff が 0 になるまで続ける
-            for i in range(1, len(adjusted_word2ph)):
-                if adjusted_word2ph_element_index + i >= len(adjusted_word2ph):
-                    break  # adjusted_word2ph の最後に達した場合は諦める
-                if adjusted_word2ph[adjusted_word2ph_element_index + i] - diff >= 1:
-                    adjusted_word2ph[adjusted_word2ph_element_index + i] -= diff
-                    break
-                else:
-                    diff -= adjusted_word2ph[adjusted_word2ph_element_index + i] - 1
-                    adjusted_word2ph[adjusted_word2ph_element_index + i] = 1
-                    if diff == 0:
-                        break
-
-    # 逆に、generated_phone から given_phone の間で音素が増えた場合 (例: a, s, u -> a, sh, i, t, a) 、
-    # 1文字あたり7音素以上も割り当てられてしまう場合があるので、最大6音素にした上で削った分の差分を次の要素に加える
-    # 次の要素に差分を加えた結果7音素以上になってしまう場合は、その差分をさらに次の要素に加える
-    for adjusted_word2ph_element_index, adjusted_word2ph_element in enumerate(adjusted_word2ph):  # fmt: skip
-        if adjusted_word2ph_element > 6:
-            diff = adjusted_word2ph_element - 6
-            adjusted_word2ph[adjusted_word2ph_element_index] = 6
-            for i in range(1, len(adjusted_word2ph)):
-                if adjusted_word2ph_element_index + i >= len(adjusted_word2ph):
-                    break  # adjusted_word2ph の最後に達した場合は諦める
-                if adjusted_word2ph[adjusted_word2ph_element_index + i] + diff <= 6:
-                    adjusted_word2ph[adjusted_word2ph_element_index + i] += diff
-                    break
-                else:
-                    diff -= 6 - adjusted_word2ph[adjusted_word2ph_element_index + i]
-                    adjusted_word2ph[adjusted_word2ph_element_index + i] = 6
-                    if diff == 0:
-                        break
-
-    # この時点で given_phone の長さと adjusted_word2ph に記録されている音素数の合計が一致していない場合、
-    # 乖離が大きすぎて調整しきれなかったことを意味する
-    # この場合、なるべく正確性を維持できるよう、以下のように調整して無理やり辻褄を合わせる
-    total_phonemes = sum(adjusted_word2ph)
-    target_total_phonemes = len(given_phone)
-    if total_phonemes != target_total_phonemes:
-        # 音素数が多すぎる場合は、大きい値から順に減らしていく
-        if total_phonemes > target_total_phonemes:
-            diff = total_phonemes - target_total_phonemes
-            # 要素の値が大きい順にインデックスを取得
-            indices = sorted(
-                range(len(adjusted_word2ph)),
-                key=lambda i: adjusted_word2ph[i],
-                reverse=True,
-            )
-            # まずは1以上6以下の制限内で調整を試みる
-            for i in indices:
-                if adjusted_word2ph[i] > 1 and diff > 0:
-                    reduce = min(adjusted_word2ph[i] - 1, diff)
-                    adjusted_word2ph[i] -= reduce
-                    diff -= reduce
-                if diff == 0:
-                    break
-            # それでも調整できない場合は、制限を解除して強制的に調整
-            if diff > 0:
-                # 残りの差分を要素数で割って、各要素から均等に引く
-                per_element = diff // len(adjusted_word2ph)
-                remainder = diff % len(adjusted_word2ph)
-                for i in range(len(adjusted_word2ph)):
-                    if i < remainder:
-                        adjusted_word2ph[i] = max(
-                            1, adjusted_word2ph[i] - (per_element + 1)
-                        )
-                    else:
-                        adjusted_word2ph[i] = max(1, adjusted_word2ph[i] - per_element)
-
-        # 音素数が少なすぎる場合は、小さい値から順に増やしていく
+        # セル数が上限以内なら全探索し、上限を超える極端な長文のみ対角線周囲の帯域へ制限する
+        if (n + 1) * (m + 1) <= MAX_DP_CELLS:
+            row_los = [0] * (n + 1)
+            row_his = [m] * (n + 1)
         else:
-            diff = target_total_phonemes - total_phonemes
-            # 要素の値が小さい順にインデックスを取得
-            indices = sorted(
-                range(len(adjusted_word2ph)),
-                key=lambda i: adjusted_word2ph[i],
-            )
-            # まずは1以上6以下の制限内で調整を試みる
-            for i in indices:
-                if adjusted_word2ph[i] < 6 and diff > 0:
-                    increase = min(6 - adjusted_word2ph[i], diff)
-                    adjusted_word2ph[i] += increase
-                    diff -= increase
-                if diff == 0:
-                    break
-            # それでも調整できない場合は、制限を解除して強制的に調整
-            if diff > 0:
-                # 残りの差分を要素数で割って、各要素に均等に足す
-                per_element = diff // len(adjusted_word2ph)
-                remainder = diff % len(adjusted_word2ph)
-                for i in range(len(adjusted_word2ph)):
-                    if i < remainder:
-                        adjusted_word2ph[i] += per_element + 1
-                    else:
-                        adjusted_word2ph[i] += per_element
+            min_half_band = max(MIN_DP_HALF_BAND, (m + n - 1) // n + 1)
+            half_band = max(min_half_band, MAX_DP_CELLS // (2 * (n + 1)))
+            row_los = [0] * (n + 1)
+            row_his = [0] * (n + 1)
+            for i in range(n + 1):
+                center = (i * m) // n
+                row_los[i] = max(0, center - half_band)
+                row_his[i] = min(m, center + half_band)
 
-    # 最初に削除した前後のダミー要素を追加して返す
-    # この時点で given_phone の長さと adjusted_word2ph に記録されている音素数の合計が一致していない場合、
-    # 呼び出し元の clean_text_with_given_phone_tone() から InvalidPhoneError が送出される
+        backtrace: list[bytearray] = []
+
+        # i = 0 行 (先頭からの純粋な挿入) を初期化する
+        row0_hi = row_his[0]
+        prev_lo = 0
+        prev_hi = row0_hi
+        prev_row = list(range(row0_hi + 1))
+        row0_ops = bytearray(row0_hi + 1)
+        for j in range(1, row0_hi + 1):
+            row0_ops[j] = OP_INS
+        backtrace.append(row0_ops)
+
+        # 1 行ずつ前進計算し、1 セル 1 バイトの操作コードだけをバックトラック表へ記録する
+        for i in range(1, n + 1):
+            gen_phone = gen_block[i - 1]
+            gen_symbol = gen_is_symbol[i - 1]
+            curr_lo = row_los[i]
+            curr_hi = row_his[i]
+            width = curr_hi - curr_lo + 1
+            curr_row = [DP_INF] * width
+            curr_ops = bytearray(width)
+
+            for j in range(curr_lo, curr_hi + 1):
+                offset = j - curr_lo
+                if j == 0:
+                    curr_row[offset] = i
+                    curr_ops[offset] = OP_DEL
+                    continue
+
+                sub_cost = (
+                    0
+                    if gen_phone == giv_block[j - 1]
+                    else (1 if gen_symbol == giv_is_symbol[j - 1] else 3)
+                )
+                diag_cost = (
+                    prev_row[j - 1 - prev_lo] + sub_cost
+                    if prev_lo <= j - 1 <= prev_hi
+                    else DP_INF
+                )
+                del_cost = (
+                    prev_row[j - prev_lo] + 1 if prev_lo <= j <= prev_hi else DP_INF
+                )
+                ins_cost = curr_row[offset - 1] + 1 if offset > 0 else DP_INF
+
+                # 完全一致を最優先し、置換より挿入を先に取ることで伸長分を置換語の直後へ寄せる
+                min_cost = diag_cost
+                if ins_cost < min_cost:
+                    min_cost = ins_cost
+                if del_cost < min_cost:
+                    min_cost = del_cost
+
+                curr_row[offset] = min_cost
+                if sub_cost == 0 and diag_cost == min_cost:
+                    curr_ops[offset] = OP_MATCH
+                elif ins_cost == min_cost:
+                    curr_ops[offset] = OP_INS
+                elif del_cost == min_cost:
+                    curr_ops[offset] = OP_DEL
+                else:
+                    curr_ops[offset] = OP_SUB
+
+            backtrace.append(curr_ops)
+            prev_row = curr_row
+            prev_lo = curr_lo
+            prev_hi = curr_hi
+
+        ops_rev: list[tuple[str, int | None, int | None]] = []
+        i = n
+        j = m
+        while i > 0 or j > 0:
+            op = backtrace[i][j - row_los[i]]
+            if op == OP_MATCH:
+                ops_rev.append(("match", gen_offset + i - 1, giv_offset + j - 1))
+                i -= 1
+                j -= 1
+            elif op == OP_INS:
+                ops_rev.append(("ins", None, giv_offset + j - 1))
+                j -= 1
+            elif op == OP_DEL:
+                ops_rev.append(("del", gen_offset + i - 1, None))
+                i -= 1
+            else:
+                ops_rev.append(("sub", gen_offset + i - 1, giv_offset + j - 1))
+                i -= 1
+                j -= 1
+
+        ops_rev.reverse()
+        return ops_rev
+
+    # word2ph・generated_phone・given_phone の先頭と末尾にはダミー要素 (1 / "_") が入っているため、内部要素だけを取り出す
+    inner_word2ph = word2ph[1:-1]
+    inner_generated_phone = generated_phone[1:-1]
+    inner_given_phone = given_phone[1:-1]
+
+    # 本文トークンが存在しない場合はダミー要素のみを返す
+    if len(inner_word2ph) == 0:
+        return [1, 1]
+
+    # 語ごとの文字スロット数を確定する (未指定時は 1 文字を 1 語として扱い、既存の 3 引数呼び出しと互換を保つ)
+    if word_token_counts is None:
+        resolved_word_slots = [1] * len(inner_word2ph)
+    else:
+        # __distribute_phone() は n_word == 0 のときに長さ 1 のリストを返すため、0 トークンの語も 1 スロットとして数える
+        resolved_word_slots = [
+            token_count if token_count > 0 else 1 for token_count in word_token_counts
+        ]
+        if sum(resolved_word_slots) != len(inner_word2ph):
+            raise ValueError(
+                f"Sum of word_token_counts ({sum(resolved_word_slots)}) != len(inner_word2ph) ({len(inner_word2ph)})"
+            )
+
+    # 生成音素の各インデックスがどの語に属するかを展開する
+    phone_to_word: list[int] = []
+    char_offset = 0
+    for word_idx, slot_count in enumerate(resolved_word_slots):
+        word_phone_total = sum(inner_word2ph[char_offset : char_offset + slot_count])
+        phone_to_word.extend([word_idx] * word_phone_total)
+        char_offset += slot_count
+
+    if len(phone_to_word) != len(inner_generated_phone):
+        raise ValueError(
+            f"Sum of inner word2ph ({len(phone_to_word)}) != len(inner_generated_phone) ({len(inner_generated_phone)})"
+        )
+
+    gen_len = len(inner_generated_phone)
+    giv_len = len(inner_given_phone)
+
+    # 先頭から一致する共通接頭辞の長さを求める
+    prefix_len = 0
+    max_prefix = min(gen_len, giv_len)
+    while (
+        prefix_len < max_prefix
+        and inner_generated_phone[prefix_len] == inner_given_phone[prefix_len]
+    ):
+        prefix_len += 1
+
+    # 末尾から一致する共通接尾辞の長さを求める
+    suffix_len = 0
+    max_suffix = min(gen_len - prefix_len, giv_len - prefix_len)
+    while (
+        suffix_len < max_suffix
+        and inner_generated_phone[gen_len - 1 - suffix_len]
+        == inner_given_phone[giv_len - 1 - suffix_len]
+    ):
+        suffix_len += 1
+
+    # 共通の前後を除いた差分区間をアライメントし、操作列を左から右へ並べる
+    gen_mid = inner_generated_phone[prefix_len : gen_len - suffix_len]
+    giv_mid = inner_given_phone[prefix_len : giv_len - suffix_len]
+    mid_gen_len = len(gen_mid)
+    mid_giv_len = len(giv_mid)
+
+    # 操作列の各要素は (op_kind, gen_idx_or_none, giv_idx_or_none) とする
+    ops: list[tuple[str, int | None, int | None]] = [
+        ("match", idx, idx) for idx in range(prefix_len)
+    ]
+
+    if mid_gen_len == 0 and mid_giv_len > 0:
+        for j in range(mid_giv_len):
+            ops.append(("ins", None, prefix_len + j))
+    elif mid_gen_len > 0 and mid_giv_len == 0:
+        for i in range(mid_gen_len):
+            ops.append(("del", prefix_len + i, None))
+    elif mid_gen_len > 0 and mid_giv_len > 0:
+        ops.extend(align_phone_block_dp(gen_mid, giv_mid, prefix_len, prefix_len))
+
+    for offset in range(suffix_len):
+        gen_idx = gen_len - suffix_len + offset
+        giv_idx = giv_len - suffix_len + offset
+        ops.append(("match", gen_idx, giv_idx))
+
+    # まず一致と置換を対応する語へ集計し、各操作位置から見た直左・直右の残存音素 (word_idx, is_symbol) を記録する
+    word_phone_counts = [0] * len(resolved_word_slots)
+    op_count = len(ops)
+    left_kept: list[tuple[int, bool] | None] = [None] * op_count
+    right_kept: list[tuple[int, bool] | None] = [None] * op_count
+
+    last_kept: tuple[int, bool] | None = None
+    for idx, (op_kind, gen_idx, _) in enumerate(ops):
+        if op_kind in ("match", "sub") and gen_idx is not None:
+            word_idx = phone_to_word[gen_idx]
+            word_phone_counts[word_idx] += 1
+            last_kept = (word_idx, is_symbol_phone(inner_generated_phone[gen_idx]))
+        left_kept[idx] = last_kept
+
+    next_kept: tuple[int, bool] | None = None
+    for idx in range(op_count - 1, -1, -1):
+        op_kind, gen_idx, _ = ops[idx]
+        if op_kind in ("match", "sub") and gen_idx is not None:
+            next_kept = (
+                phone_to_word[gen_idx],
+                is_symbol_phone(inner_generated_phone[gen_idx]),
+            )
+        right_kept[idx] = next_kept
+
+    # 連続する挿入区間は直左・直右の残存語の間で単調に分割して帰属させ、挿入順と語の並びを一致させる
+    fallback_word = phone_to_word[0] if len(phone_to_word) > 0 else 0
+    idx = 0
+    while idx < op_count:
+        if ops[idx][0] != "ins":
+            idx += 1
+            continue
+
+        # 同じ残存語ペアの間に並ぶ挿入 (間に del を挟む場合を含む) を 1 つの区間として集める
+        run_giv_indices: list[int] = []
+        left_candidate = left_kept[idx]
+        right_candidate = right_kept[idx]
+        while idx < op_count and ops[idx][0] in ("ins", "del"):
+            op_kind, _, giv_idx = ops[idx]
+            if op_kind == "ins" and giv_idx is not None:
+                run_giv_indices.append(giv_idx)
+            idx += 1
+
+        run_len = len(run_giv_indices)
+        if left_candidate is not None and right_candidate is not None:
+            if left_candidate[1] != right_candidate[1]:
+                # 記号と通常音素の境界では、先頭から左語と同種が続く範囲だけを左語へ、残りを右語へ割り当てる
+                left_prefix_len = 0
+                while (
+                    left_prefix_len < run_len
+                    and is_symbol_phone(
+                        inner_given_phone[run_giv_indices[left_prefix_len]]
+                    )
+                    == left_candidate[1]
+                ):
+                    left_prefix_len += 1
+                word_phone_counts[left_candidate[0]] += left_prefix_len
+                word_phone_counts[right_candidate[0]] += run_len - left_prefix_len
+            else:
+                word_phone_counts[left_candidate[0]] += run_len
+        elif left_candidate is not None:
+            word_phone_counts[left_candidate[0]] += run_len
+        elif right_candidate is not None:
+            word_phone_counts[right_candidate[0]] += run_len
+        else:
+            word_phone_counts[fallback_word] += run_len
+
+    # 各語に集まった音素数を、学習時の g2p() と同じ __distribute_phone() で語内の文字へ再配分する
+    adjusted_word2ph: list[int] = []
+    for word_idx, slot_count in enumerate(resolved_word_slots):
+        adjusted_word2ph.extend(
+            __distribute_phone(word_phone_counts[word_idx], slot_count)
+        )
+
+    # 先頭と末尾のダミー要素を復元して返す
     return [1] + adjusted_word2ph + [1]
 
 

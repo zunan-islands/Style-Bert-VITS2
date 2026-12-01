@@ -2,6 +2,7 @@
 日本語 g2p 処理の回帰テスト。
 """
 
+import random
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -18,7 +19,7 @@ from style_bert_vits2.nlp import (
     bert_models,
     clean_text_with_given_phone_tone,
 )
-from style_bert_vits2.nlp.japanese.g2p import text_to_sep_kata
+from style_bert_vits2.nlp.japanese.g2p import adjust_word2ph, text_to_sep_kata
 from style_bert_vits2.nlp.japanese.g2p_utils import (
     kata_tone2phone_tone,
     phone_tone2kata_tone,
@@ -1099,3 +1100,421 @@ def test_normalize_nanairo_emoji_text_combined() -> None:
 
     # ❤️ (U+2764 + U+FE0F) → VS16除去 → ❤ → 意味的マッピング → 🫶
     assert normalize_nanairo_emoji_text("大好き❤\ufe0f") == "大好き🫶"
+
+
+# ============================================================
+# adjust_word2ph の回帰テスト
+# ============================================================
+
+
+def test_adjust_word2ph_assigns_zero_to_removed_punctuation() -> None:
+    """前後の記号音素が削除されて音素数が本文文字数を下回っても、削除された記号へ 0 を割り当てて整合することを確認する。"""
+
+    given_phone = ["_", "k", "i", "m", "o", "ch", "i", "i", "i", "_"]
+    given_tone = [0, 0, 0, 1, 1, 1, 1, 1, 0, 0]
+
+    norm_text, phones, tones, word2ph, _, _, _ = clean_text_with_given_phone_tone(
+        text="…きもちいい…",
+        language=Languages.JP,
+        given_phone=given_phone,
+        given_tone=given_tone,
+        use_jp_extra=True,
+        raise_yomi_error=False,
+    )
+
+    assert norm_text == "...きもちいい..."
+    assert phones == given_phone
+    assert tones == given_tone
+    assert word2ph == [1, 0, 0, 0, 2, 2, 2, 1, 1, 0, 0, 0, 1]
+    _assert_phone_tone_word2ph_consistency(phones, tones, word2ph)
+
+
+def test_adjust_word2ph_preserves_kanji_alignment_when_surrounding_punctuation_removed() -> (
+    None
+):
+    """漢字を含む文から前後の記号音素だけを削除した際、本文側の word2ph が 1 音素もずれずに保たれることを確認する。"""
+
+    _, base_phones, base_tones, base_word2ph, _, _, _ = (
+        clean_text_with_given_phone_tone(
+            text="…今日はいい天気ですね…",
+            language=Languages.JP,
+            use_jp_extra=True,
+            raise_yomi_error=False,
+        )
+    )
+    # 先頭と末尾の '.' 音素だけを取り除く
+    filtered_pairs = [
+        (phone, tone) for phone, tone in zip(base_phones, base_tones) if phone != "."
+    ]
+    given_phone = [phone for phone, _ in filtered_pairs]
+    given_tone = [tone for _, tone in filtered_pairs]
+
+    _, phones, tones, word2ph, _, _, _ = clean_text_with_given_phone_tone(
+        text="…今日はいい天気ですね…",
+        language=Languages.JP,
+        given_phone=given_phone,
+        given_tone=given_tone,
+        use_jp_extra=True,
+        raise_yomi_error=False,
+    )
+
+    assert word2ph[:4] == [1, 0, 0, 0]
+    assert word2ph[-4:] == [0, 0, 0, 1]
+    assert word2ph[4:-4] == base_word2ph[4:-4]
+    _assert_phone_tone_word2ph_consistency(phones, tones, word2ph)
+
+
+def test_adjust_word2ph_redistributes_word_phonemes_evenly() -> None:
+    """語単位で読みを差し替えた際、学習時の g2p() と同じく語内の文字へ均等配分されることを確認する。"""
+
+    # 「今日」2 文字を「コンニチ」(7 音素) へ読み替えた場合は [4, 3] に配分される
+    given_phone_konnichi = ["_", "k", "o", "N", "n", "i", "ch", "i", "_"]
+    given_tone_konnichi = [0] * len(given_phone_konnichi)
+    _, phones_konnichi, tones_konnichi, word2ph_konnichi, _, _, _ = (
+        clean_text_with_given_phone_tone(
+            text="今日",
+            language=Languages.JP,
+            given_phone=given_phone_konnichi,
+            given_tone=given_tone_konnichi,
+            use_jp_extra=True,
+            raise_yomi_error=False,
+        )
+    )
+    assert word2ph_konnichi == [1, 4, 3, 1]
+    _assert_phone_tone_word2ph_consistency(
+        phones_konnichi, tones_konnichi, word2ph_konnichi
+    )
+
+    # 「明日」2 文字を「アス」(3 音素) へ読み替えた場合は [2, 1] に配分される
+    given_phone_asu = ["_", "a", "s", "u", "_"]
+    given_tone_asu = [0] * len(given_phone_asu)
+    _, phones_asu, tones_asu, word2ph_asu, _, _, _ = clean_text_with_given_phone_tone(
+        text="明日",
+        language=Languages.JP,
+        given_phone=given_phone_asu,
+        given_tone=given_tone_asu,
+        use_jp_extra=True,
+        raise_yomi_error=False,
+    )
+    assert word2ph_asu == [1, 2, 1, 1]
+    _assert_phone_tone_word2ph_consistency(phones_asu, tones_asu, word2ph_asu)
+
+
+def test_adjust_word2ph_handles_tail_change_and_pure_tail_insertion() -> None:
+    """既存の 3 引数呼び出し互換を保ったまま、末尾の変更と純粋な末尾挿入を正しく反映できることを確認する。"""
+
+    # 純粋な末尾挿入
+    assert adjust_word2ph(
+        [1, 2, 2, 1],
+        ["_", "t", "e", "s", "u", "_"],
+        ["_", "t", "e", "s", "u", "q", "_"],
+    ) == [1, 2, 3, 1]
+
+    # 末尾の変更を伴う伸長
+    assert adjust_word2ph(
+        [1, 2, 2, 1],
+        ["_", "t", "e", "s", "u", "_"],
+        ["_", "t", "e", "k", "i", "m", "a", "_"],
+    ) == [1, 2, 4, 1]
+
+    # 記号と音素の異種置換を避け、削除された記号を 0 にして音素を通常文字へ寄せる
+    assert adjust_word2ph(
+        [1, 1, 1, 1, 1, 1],
+        ["_", ".", ".", ".", "a", "_"],
+        ["_", "i", "u", "e", "_"],
+    ) == [1, 0, 0, 0, 3, 1]
+
+    # 先頭・末尾の記号が削除されつつ近傍へ通常音素が挿入された場合、削除済み記号は 0 のまま通常文字へ帰属させる
+    assert adjust_word2ph(
+        [1, 1, 1, 1, 1, 1],
+        ["_", ".", ".", ".", "i", "_"],
+        ["_", "k", "i", "_"],
+    ) == [1, 0, 0, 0, 2, 1]
+    assert adjust_word2ph(
+        [1, 1, 1, 1, 1, 1],
+        ["_", "a", ".", ".", ".", "_"],
+        ["_", "a", "i", "_"],
+    ) == [1, 2, 0, 0, 0, 1]
+
+    # 読点直後に通常音素が挿入された場合は、同種の残存語である右側の文字へ帰属させる
+    assert adjust_word2ph(
+        [1, 1, 1, 1, 1],
+        ["_", "a", ",", "i", "_"],
+        ["_", "a", ",", "k", "i", "_"],
+    ) == [1, 1, 1, 2, 1]
+
+
+def test_adjust_word2ph_handles_equal_length_shifted_edits() -> None:
+    """音素数が同じでも別位置で削除と挿入が起きた場合、word2ph が再対応付けされることを確認する。"""
+
+    # 先頭の三点リーダーが削除され、後続の「あ」が 4 音素へ伸長した等長ケース
+    given_phone = ["_", "a", "k", "a", "a", "_"]
+    given_tone = [0, 0, 0, 0, 0, 0]
+
+    _, phones, tones, word2ph, _, _, _ = clean_text_with_given_phone_tone(
+        text="…あ",
+        language=Languages.JP,
+        given_phone=given_phone,
+        given_tone=given_tone,
+        use_jp_extra=True,
+        raise_yomi_error=False,
+    )
+
+    assert word2ph == [1, 0, 0, 0, 4, 1]
+    _assert_phone_tone_word2ph_consistency(phones, tones, word2ph)
+
+
+def test_adjust_word2ph_handles_nanairo_emoji_and_non_jp_extra() -> None:
+    """Nanairo 絵文字の削除と非 JP-Extra の N→n 変換でも word2ph の整合が保たれることを確認する。"""
+
+    _, base_phones, base_tones, base_word2ph, _, _, _ = (
+        clean_text_with_given_phone_tone(
+            text="テスト🤭です",
+            language=Languages.JP,
+            use_jp_extra=True,
+            use_nanairo=True,
+            raise_yomi_error=False,
+        )
+    )
+    filtered_pairs = [
+        (phone, tone) for phone, tone in zip(base_phones, base_tones) if phone != "🤭"
+    ]
+    given_phone = [phone for phone, _ in filtered_pairs]
+    given_tone = [tone for _, tone in filtered_pairs]
+
+    _, phones, tones, word2ph, _, _, _ = clean_text_with_given_phone_tone(
+        text="テスト🤭です",
+        language=Languages.JP,
+        given_phone=given_phone,
+        given_tone=given_tone,
+        use_jp_extra=True,
+        use_nanairo=True,
+        raise_yomi_error=False,
+    )
+    assert word2ph == [
+        *base_word2ph[:4],
+        0,
+        *base_word2ph[5:],
+    ]
+    _assert_phone_tone_word2ph_consistency(phones, tones, word2ph)
+
+    # 非 JP-Extra モデルでは N を n へ変換した上で整合する
+    given_phone_non_jp_extra = ["_", "k", "o", "n", "_"]
+    given_tone_non_jp_extra = [0, 0, 0, 0, 0]
+    _, phones_non_jp, tones_non_jp, word2ph_non_jp, _, _, _ = (
+        clean_text_with_given_phone_tone(
+            text="今日",
+            language=Languages.JP,
+            given_phone=["_", "k", "o", "N", "_"],
+            given_tone=given_tone_non_jp_extra,
+            use_jp_extra=False,
+            raise_yomi_error=False,
+        )
+    )
+    assert phones_non_jp == given_phone_non_jp_extra
+    assert word2ph_non_jp == [1, 2, 1, 1]
+    _assert_phone_tone_word2ph_consistency(phones_non_jp, tones_non_jp, word2ph_non_jp)
+
+
+def test_adjust_word2ph_deterministic_random_edits_never_fail() -> None:
+    """多様なランダム編集 (極端な短縮・伸長・記号削除を含む) でも常に長さ・総和・非負条件を満たすことを確認する。"""
+
+    rng = random.Random(20261201)
+    sample_texts = [
+        "…きもちいい…",
+        "今日はいい天気ですね。",
+        "WebSocket通信のテストです！",
+        "明日、東京・大阪へ行く？",
+    ]
+    candidate_phones = ["a", "i", "u", "e", "o", "k", "s", "t", "N", ".", ","]
+
+    for text in sample_texts:
+        norm_text, base_phones, _, _, _, _, _ = clean_text_with_given_phone_tone(
+            text=text,
+            language=Languages.JP,
+            use_jp_extra=True,
+            raise_yomi_error=False,
+        )
+        inner_base = base_phones[1:-1]
+        for _ in range(50):
+            edited = list(inner_base)
+            op_count = rng.randint(1, max(1, len(inner_base)))
+            for _ in range(op_count):
+                op = rng.choice(["delete", "insert", "replace"])
+                if op == "delete" and len(edited) > 1:
+                    edited.pop(rng.randrange(len(edited)))
+                elif op == "insert":
+                    edited.insert(
+                        rng.randrange(len(edited) + 1),
+                        rng.choice(candidate_phones),
+                    )
+                elif op == "replace" and len(edited) > 0:
+                    edited[rng.randrange(len(edited))] = rng.choice(candidate_phones)
+
+            given_phone = ["_", *edited, "_"]
+            given_tone = [0] * len(given_phone)
+            _, phones, tones, word2ph, _, _, _ = clean_text_with_given_phone_tone(
+                text=text,
+                language=Languages.JP,
+                given_phone=given_phone,
+                given_tone=given_tone,
+                use_jp_extra=True,
+                raise_yomi_error=False,
+            )
+            assert phones == given_phone
+            assert tones == given_tone
+            assert len(word2ph) == len(norm_text) + 2
+            assert all(count >= 0 for count in word2ph)
+            _assert_phone_tone_word2ph_consistency(phones, tones, word2ph)
+
+
+def test_adjust_word2ph_preserves_monotonic_order_in_mixed_insertion_run() -> None:
+    """記号と通常音素が混在する連続挿入でも、語の並び順と挿入順が単調に保たれることを確認する。"""
+
+    # 読点と「い」の間に [k, a, ,] が連続挿入された場合、先頭が通常音素のため区間全体を右の「い」へ寄せる
+    given_phone_right = ["_", "a", ",", "k", "a", ",", "i", "_"]
+    _, phones_right, tones_right, word2ph_right, _, _, _ = (
+        clean_text_with_given_phone_tone(
+            text="あ、い",
+            language=Languages.JP,
+            given_phone=given_phone_right,
+            given_tone=[0] * len(given_phone_right),
+            use_jp_extra=True,
+            raise_yomi_error=False,
+        )
+    )
+    assert word2ph_right == [1, 1, 1, 4, 1]
+    _assert_phone_tone_word2ph_consistency(phones_right, tones_right, word2ph_right)
+
+    # 先頭が記号で後続が通常音素の [., k, a] は、先頭の記号だけ左の読点へ、残りを右の「い」へ単調分割する
+    given_phone_split = ["_", "a", ",", ".", "k", "a", "i", "_"]
+    _, phones_split, tones_split, word2ph_split, _, _, _ = (
+        clean_text_with_given_phone_tone(
+            text="あ、い",
+            language=Languages.JP,
+            given_phone=given_phone_split,
+            given_tone=[0] * len(given_phone_split),
+            use_jp_extra=True,
+            raise_yomi_error=False,
+        )
+    )
+    assert word2ph_split == [1, 1, 2, 3, 1]
+    _assert_phone_tone_word2ph_consistency(phones_split, tones_split, word2ph_split)
+
+
+def test_adjust_word2ph_handles_long_text_boundary_edits_fast() -> None:
+    """長文の両端だけを編集した場合でも、帯域付き DP により高速かつ正確に再配分できることを確認する。"""
+
+    base_word2ph = [1] + [1] * 4800 + [1]
+    base_phones = ["_"] + ["a", "i", "u", "e", "o", ","] * 800 + ["_"]
+    given_phones = list(base_phones)
+    given_phones[1] = "i"
+    given_phones[-2] = "."
+
+    adjusted = adjust_word2ph(base_word2ph, base_phones, given_phones)
+    assert adjusted == base_word2ph
+    assert sum(adjusted) == len(given_phones)
+
+    # DP 上限を超える巨大な完全不一致ブロックでも帯域付き DP で破綻せずに整合を保つ
+    huge_gen = ["_"] + ["a"] * 700 + ["_"]
+    huge_giv = ["_"] + ["i"] * 750 + ["_"]
+    huge_word2ph = [1] + [1] * 700 + [1]
+    adjusted_huge = adjust_word2ph(huge_word2ph, huge_gen, huge_giv)
+    assert len(adjusted_huge) == len(huge_word2ph)
+    assert sum(adjusted_huge) == len(huge_giv)
+    assert all(count >= 0 for count in adjusted_huge)
+
+    # 長文で先頭・末尾を同時編集しても、重み付き編集距離で元の語割当を保つことを確認する
+    long_text = "あいう、" + "今日はいい天気ですね、" * 14 + "あ"
+    _, long_base_phones, _, long_base_word2ph, _, _, _ = (
+        clean_text_with_given_phone_tone(
+            text=long_text,
+            language=Languages.JP,
+            use_jp_extra=True,
+            raise_yomi_error=False,
+        )
+    )
+    long_given_phones = list(long_base_phones)
+    long_given_phones[1:4] = ["u", "e", "o"]
+    long_given_phones[-2] = "u"
+    _, long_phones, long_tones, long_word2ph, _, _, _ = (
+        clean_text_with_given_phone_tone(
+            text=long_text,
+            language=Languages.JP,
+            given_phone=long_given_phones,
+            given_tone=[0] * len(long_given_phones),
+            use_jp_extra=True,
+            raise_yomi_error=False,
+        )
+    )
+    assert long_word2ph == long_base_word2ph
+    _assert_phone_tone_word2ph_consistency(long_phones, long_tones, long_word2ph)
+
+    # 長文の完全不一致でも、位置が 1 ずれた句読点が元の記号トークンへ割り当てられることを確認する
+    shifted_punct_text = "あ" * 127 + "、" + "い" * 129
+    shifted_punct_phones = ["_"] + ["u"] * 128 + ["."] + ["e"] * 128 + ["_"]
+    _, sp_phones, sp_tones, sp_word2ph, _, _, _ = clean_text_with_given_phone_tone(
+        text=shifted_punct_text,
+        language=Languages.JP,
+        given_phone=shifted_punct_phones,
+        given_tone=[0] * len(shifted_punct_phones),
+        use_jp_extra=True,
+        raise_yomi_error=False,
+    )
+    # 読点トークン (先頭ダミー 1 + 「あ」127 = index 128) に「.」の 1 音素が割り当てられる
+    assert sp_word2ph[128] == 1
+    assert sum(sp_word2ph[1:128]) == 128
+    assert sum(sp_word2ph[129:-1]) == 128
+    _assert_phone_tone_word2ph_consistency(sp_phones, sp_tones, sp_word2ph)
+
+    # 長文内で似た句が入れ替わっても、別の句へ音素が偏らず元の語割当を保つことを確認する
+    clause_a = "山田さんに電話したよ"
+    clause_b = "浜田さんに電話したね"
+    middle_text = (
+        "本日の会議では新しい商品の発売時期について話し合います、"
+        "前回の資料を参考にして各部署からの意見を聞き、必要な作業と担当者を確認します、"
+        "来週までに報告をまとめて、次の会議で全員に共有する予定です、"
+        "追加で確認したいことがあれば担当者に連絡してください、準備ができ次第こちらから案内します、"
+    )
+    swapped_base_text = f"{clause_a}、{clause_b}、{middle_text}あ"
+    swapped_edited_text = f"{clause_b}、{clause_a}、{middle_text}お"
+    _, _, _, swapped_base_word2ph, _, _, _ = clean_text_with_given_phone_tone(
+        text=swapped_base_text,
+        language=Languages.JP,
+        use_jp_extra=True,
+        raise_yomi_error=False,
+    )
+    _, swapped_given_phones, swapped_given_tones, _, _, _, _ = (
+        clean_text_with_given_phone_tone(
+            text=swapped_edited_text,
+            language=Languages.JP,
+            use_jp_extra=True,
+            raise_yomi_error=False,
+        )
+    )
+    _, sw_phones, sw_tones, sw_word2ph, _, _, _ = clean_text_with_given_phone_tone(
+        text=swapped_base_text,
+        language=Languages.JP,
+        given_phone=swapped_given_phones,
+        given_tone=swapped_given_tones,
+        use_jp_extra=True,
+        raise_yomi_error=False,
+    )
+    assert sw_word2ph == swapped_base_word2ph
+    _assert_phone_tone_word2ph_consistency(sw_phones, sw_tones, sw_word2ph)
+
+    # 近傍に読点が 2 つある長文でも、位置が一致する 1 つ目の読点へ「.」が割り当てられることを確認する
+    two_punct_text = "あ" * 127 + "、" + "い" * 15 + "、" + "い" * 113
+    two_punct_phones = ["_"] + ["u"] * 127 + ["."] + ["e"] * 129 + ["_"]
+    _, tp_phones, tp_tones, tp_word2ph, _, _, _ = clean_text_with_given_phone_tone(
+        text=two_punct_text,
+        language=Languages.JP,
+        given_phone=two_punct_phones,
+        given_tone=[0] * len(two_punct_phones),
+        use_jp_extra=True,
+        raise_yomi_error=False,
+    )
+    assert tp_word2ph[128] == 1
+    assert tp_word2ph[144] == 0
+    assert all(count > 0 for count in tp_word2ph[129:144])
+    _assert_phone_tone_word2ph_consistency(tp_phones, tp_tones, tp_word2ph)

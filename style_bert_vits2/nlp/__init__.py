@@ -405,24 +405,35 @@ def clean_text_with_given_phone_tone(
         ## 音素数が _clean_text() の生成結果と一致して word2ph の調整に入らない場合も、必ずここで変換する
         if language == Languages.JP and not use_jp_extra:
             given_phone = [p if p != "N" else "n" for p in given_phone]
-        # 与えられた音素数と pyopenjtalk で生成した読みの音素数が一致しない
-        if len(given_phone) != sum(word2ph):
-            # 日本語の場合、len(given_phone) と sum(word2ph) が一致するように word2ph を適切に調整する
-            # 他の言語は word2ph の調整方法が思いつかないのでエラー
+        # 与えられた音素列が pyopenjtalk で生成した読みの音素列と異なる場合、word2ph を再対応付けする
+        ## 音素数が同じでも別位置で削除と挿入が起きていれば文字と音素の対応がずれるため、長さではなく内容の不一致で判定する
+        if given_phone != phone:
+            # 日本語の場合、語単位のアライメントで word2ph を given_phone に合わせて再配分する
+            # 他の言語は音素数が異なる場合のみエラーとする
             if language == Languages.JP:
-                from style_bert_vits2.nlp.japanese.g2p import adjust_word2ph
+                from style_bert_vits2.nlp.japanese.g2p import (
+                    adjust_word2ph,
+                    count_word_tokens,
+                )
 
+                word_token_counts = (
+                    count_word_tokens(sep_text, use_nanairo=use_nanairo)
+                    if sep_text is not None
+                    else None
+                )
                 # _clean_text() から取得した word2ph を調整結果で上書き
-                word2ph = adjust_word2ph(word2ph, phone, given_phone)
-                # 上記処理により word2ph の合計が given_phone の長さと一致するはず
-                # それでも一致しないとしたら、len(generated_phone) に比べて len(given_phone) があまりに少なすぎて、
-                # 各文字ごとに最低 1 以上の音素を割り当てることが不可能だったことを意味する
-                # 通常無理やりにでも辻褄を合わせるため発生しないはずだが、どうしても一致しない場合はエラーとする
+                word2ph = adjust_word2ph(
+                    word2ph,
+                    phone,
+                    given_phone,
+                    word_token_counts=word_token_counts,
+                )
+                # 本文トークンが空の異常入力などで音素数と一致しない場合はエラーとする
                 if len(given_phone) != sum(word2ph):
                     raise InvalidPhoneError(
                         f"Length of given_phone ({len(given_phone)}) != sum of word2ph ({sum(word2ph)})"
                     )
-            else:
+            elif len(given_phone) != sum(word2ph):
                 raise InvalidPhoneError(
                     f"Length of given_phone ({len(given_phone)}) != sum of word2ph ({sum(word2ph)})"
                 )
