@@ -1015,23 +1015,40 @@ def __align_tones(
             result.append((phone, phone_tone_list[tone_index][1]))
             # 探す index を1つ進める
             tone_index += 1
-            # 促音の後に長音記号が来る場合、phone_tone_list では促音が複数回連続で出現するため、
-            # 次の音素が長音記号で、かつ現在の音素が促音だった場合は、長音記号の数だけ index を進める
+            # 促音の後に長音記号「ー」が来る場合は phone_tone_list 側に余分な促音が追加されるが、
+            # ダッシュ「―」も同じ "-" に正規化されるため、後続の本物の促音を飛ばさないよう余剰分だけをスキップする
             if phone == "q":
-                # 現在位置から連続する長音記号の数を数える
+                # 現在位置の直後に連続する "-" の数を数える
                 long_count = 0
                 pos = i + 1
                 while pos < len(phones_with_punct) and phones_with_punct[pos] == "-":
                     long_count += 1
                     pos += 1
-                # 長音記号の数だけ、phone_tone_list の中の余分な促音をスキップ
-                while (
-                    long_count > 0
-                    and tone_index < len(phone_tone_list)
-                    and phone_tone_list[tone_index][0] == "q"
-                ):
-                    tone_index += 1
-                    long_count -= 1
+                if long_count > 0:
+                    # 促音と句読点 ("-" を含む) だけが続く区間に含まれる、後続の本物の促音の数を数える
+                    future_q_count = 0
+                    scan_pos = i + 1
+                    while scan_pos < len(phones_with_punct) and (
+                        phones_with_punct[scan_pos] == "q"
+                        or phones_with_punct[scan_pos] in PUNCTUATIONS
+                    ):
+                        if phones_with_punct[scan_pos] == "q":
+                            future_q_count += 1
+                        scan_pos += 1
+                    # phone_tone_list 側で現在位置から連続する促音の総数を数える
+                    remaining_q_count = 0
+                    q_index = tone_index
+                    while (
+                        q_index < len(phone_tone_list)
+                        and phone_tone_list[q_index][0] == "q"
+                    ):
+                        remaining_q_count += 1
+                        q_index += 1
+                    # 長音記号由来の余剰な促音の数だけを上限にして index を進める
+                    skip_count = min(
+                        long_count, max(0, remaining_q_count - future_q_count)
+                    )
+                    tone_index += skip_count
         elif phone in PUNCTUATIONS:
             # phone が punctuation の場合 → (phone, 0) を追加
             result.append((phone, 0))

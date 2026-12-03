@@ -1518,3 +1518,38 @@ def test_adjust_word2ph_handles_long_text_boundary_edits_fast() -> None:
     assert tp_word2ph[144] == 0
     assert all(count > 0 for count in tp_word2ph[129:144])
     _assert_phone_tone_word2ph_consistency(tp_phones, tp_tones, tp_word2ph)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_q_count"),
+    [
+        ("あっ――って、待って！", 3),
+        ("うっ――って思った", 3),
+        ("うっ――っ、苦しい", 2),
+        ("あっ――、って思った", 3),
+        ("あっ――。って思った", 3),
+        ("あっ――！って思った", 3),
+        ("あっーーって思った", 3),
+        ("あっー―って思った", 3),
+        ("あっ―ーって思った", 3),
+        ("あっ――っ――って思った", 4),
+        ("あっーーっ――って思った", 4),
+        ("あっ――っーーって思った", 4),
+        ("あっ――", 1),
+        ("あっーー", 1),
+    ],
+)
+def test_g2p_aligns_sokuon_followed_by_dash_or_long_vowel(
+    text: str, expected_q_count: int
+) -> None:
+    """促音の直後にダッシュ「―」や長音記号「ー」が続き、さらに後続の促音が来る文でも __align_tones() が破綻しないことを確認する。"""
+
+    _, phones, tones, word2ph, _, _, _ = clean_text_with_given_phone_tone(
+        text=text,
+        language=Languages.JP,
+        use_jp_extra=True,
+        raise_yomi_error=False,
+    )
+    assert phones.count("q") == expected_q_count
+    assert "-" in phones
+    _assert_phone_tone_word2ph_consistency(phones, tones, word2ph)
