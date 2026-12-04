@@ -1032,6 +1032,10 @@ __NUMBER_WITH_JAPANESE_COMMA_SEPARATOR_PATTERN = re.compile(
 # 数が連結しないよう正規化が数の前に足した読点の仮置き
 ## 「①100円」の「1、100円」が上の桁区切りと取り違えられて「1100円」にならないよう、桁区切りを除くまでは私用領域の文字で区切る
 __ADDED_COMMA_BEFORE_DIGIT_PLACEHOLDER = "\ue001"
+# 部屋番号や数字間へ内部挿入するポーズ記号の仮置き
+## Irodori-TTS 向けの引用符ペア変換で2個以上の内部ポーズが鉤括弧へ誤変換されるのを防ぐため、
+## 元の入力由来のシングルクォートと区別して保持し、引用符変換の後に "'" へ戻す
+__INTERNAL_PAUSE_PLACEHOLDER = "\ue002"
 # 通貨記号→カタカナ読みのマッピング
 __CURRENCY_MAP = {
     "$": "ドル",
@@ -1352,8 +1356,11 @@ __IRODORI_SYMBOL_REPLACE_PATTERN = re.compile(
         for p in sorted(__IRODORI_SYMBOL_REPLACE_MAP, key=len, reverse=True)
     )
 )
+# Irodori-TTS 向けで半角ダブルクォートのペアを鉤括弧へ変換するパターン
+## 閉じスマートクォートや文末句点をまたぐと次の引用の開き括弧を奪うため、同一引用内に限定する
+__IRODORI_DOUBLE_QUOTE_PAIR_PATTERN = re.compile(r'"([^"\n「」『』“”。！？]+)"')
 # __convert_english_to_katakana() で引用符が半角 ' に正規化されたペアを鉤括弧へ戻す
-## 先頭のみの ' (号室番号のポーズマーカー等) は対象外
+## 内部挿入したポーズ記号は __INTERNAL_PAUSE_PLACEHOLDER のまま保護されるため対象外
 __IRODORI_STRAIGHT_QUOTE_PAIR_PATTERN = re.compile(r"'([^']+)'")
 # 正規化後に残す漢字系文字の範囲
 ## かなと分けておくと、〻 のように漢字だけを前提にする処理でも同じ範囲を使える
@@ -2016,10 +2023,10 @@ def normalize_text(
     res = res.replace("～", "ー")
     res = res.replace("〜", "ー")
 
-    # 数字と数字の間のスペースを ' に変換
+    # 数字と数字の間のスペースを内部ポーズ仮文字に変換
     # replace_punctuation() で半角スペースが削除される前に処理することで、
     # "5090 32G" → "509032G" → 「ゴジュウマンキュウセンサンジュウニ」のような数字連結を防ぐ
-    res = __DIGIT_SPACE_DIGIT_PATTERN.sub(r"\1'\2", res)
+    res = __DIGIT_SPACE_DIGIT_PATTERN.sub(rf"\1{__INTERNAL_PAUSE_PLACEHOLDER}\2", res)
 
     def finalize(punctuated_text: str) -> str:
         # 結合文字の濁点・半濁点を削除
@@ -2307,11 +2314,10 @@ def __collect_normalization_details(
             if details
             else (0, 0)
         )
-        normalized_start = anchor_normalized_end + len(
-            normalize_text(
-                original_text[anchor_original_end:start], for_irodori=for_irodori
-            )
+        before_norm = normalize_text(
+            original_text[anchor_original_end:start], for_irodori=for_irodori
         )
+        normalized_start = anchor_normalized_end + len(before_norm)
         # × の「かける」は前後の文字で決まるので、前後1文字を含めて変換し中央の読みを取る
         ## 記号だけの再変換は「バツ」になる。全文と同じ文脈で読んだ中央だけを details の読みにする
         isolated_span = normalized_text[
@@ -2344,22 +2350,28 @@ def __collect_normalization_details(
         normalized_end = normalized_start + len(normalized_fragment)
         if normalized_text[normalized_start:normalized_end] != normalized_fragment:
             # 「text　1kg」のような例では、起点から候補末尾までの正規化結果に空白変換を反映する
+            ## 直前の非空白語 (「郵便番号〒211-0051」の「郵便番号」など) へ開始位置が食い込む場合は挟み込みへ委ねる
             normalized_prefix = normalize_text(
                 original_text[anchor_original_end:end], for_irodori=for_irodori
             )
             normalized_end = anchor_normalized_end + len(normalized_prefix)
             normalized_start = normalized_end - len(normalized_fragment)
+            actual_before = (
+                normalized_text[anchor_normalized_end:normalized_start]
+                if normalized_start >= anchor_normalized_end
+                else ""
+            )
             if (
-                normalized_start < 0
+                normalized_start < anchor_normalized_end
+                or actual_before.rstrip(" \u3000、。,.!！?？'")
+                != before_norm.rstrip(" \u3000、。,.!！?？'")
                 or normalized_text[normalized_start:normalized_end]
                 != normalized_fragment
             ):
-                # 「小さじ1/2」の分数や「面積＝縦×横」の等号のように前後の文字列で変換が決まる区間は、区間だけの再変換が全文と食い違う
+                # 「小さじ1/2」の分数や「郵便番号〒211-0051」のように前後の文字列で変換が決まる区間は、区間だけの再変換が全文と食い違う
                 ## 直前に記録した区間までの全文の出力と、区間の前後を別々に変換した結果で全文を挟めるときだけ、その間を区間の変換結果とする
-                normalized_before = normalized_text[
-                    :anchor_normalized_end
-                ] + normalize_text(
-                    original_text[anchor_original_end:start], for_irodori=for_irodori
+                normalized_before = (
+                    normalized_text[:anchor_normalized_end] + before_norm
                 )
                 normalized_after = normalize_text(
                     original_text[end:], for_irodori=for_irodori
@@ -2368,7 +2380,7 @@ def __collect_normalization_details(
                     normalized_text.startswith(normalized_before) is False
                     or normalized_text.endswith(normalized_after) is False
                     or len(normalized_before) + len(normalized_after)
-                    >= len(normalized_text)
+                    > len(normalized_text)
                 ):
                     continue
                 normalized_start = len(normalized_before)
@@ -3125,7 +3137,16 @@ def __replace_symbols(text: str) -> str:
     text = __NEGATIVE_SIGN_PATTERN.sub("マイナス", text)
 
     # 記号類を辞書で置換
-    text = __SYMBOL_YOMI_PATTERN.sub(lambda x: __SYMBOL_YOMI_MAP[x.group()], text)
+    ## 直前に見出しの「郵便番号」が直接続いている「〒」「〶」だけ重複読みを避けて除去する
+    def _replace_symbol_yomi(match: re.Match[str]) -> str:
+        symbol = match.group()
+        if symbol in {"〒", "〶"} and __has_preceding_postal_heading(
+            match.string, match.start()
+        ):
+            return ""
+        return __SYMBOL_YOMI_MAP[symbol]
+
+    text = __SYMBOL_YOMI_PATTERN.sub(_replace_symbol_yomi, text)
 
     # 数字の前のバックスラッシュを円記号に変換
     ## __convert_numbers_to_words() は「¥100」を「100円」と自動で読み替えるが、円記号としてバックスラッシュ (U+005C) が使われているとうまく動作しないため
@@ -3133,6 +3154,32 @@ def __replace_symbols(text: str) -> str:
     text = re.sub(r"\\(?=\d)", "¥", text)
 
     return text
+
+
+# 「郵便番号」の見出しと「〒」「〶」の間に許容するつなぎ文字のパターン
+__POSTAL_HEADING_CONNECTOR_PATTERN = re.compile(r"^[\s\u3000:：、,（(「『【\[は]*$")
+
+
+def __has_preceding_postal_heading(text: str, pos: int) -> bool:
+    """
+    郵便記号の直前に見出しとしての「郵便番号」が存在するかを判定する。
+    「郵便番号は別紙です. 〒100-0001」や「郵便番号を示す記号は〒です。」のように
+    別の文や説明語を挟む場合は重複見出しとみなさない。
+
+    Args:
+        text (str): 処理対象のテキスト
+        pos (int): 郵便記号の開始位置
+
+    Returns:
+        bool: 直前に重複する「郵便番号」見出しがある場合は True
+    """
+
+    recent_prefix = text[max(0, pos - 12) : pos]
+    heading_idx = recent_prefix.rfind("郵便番号")
+    if heading_idx < 0:
+        return False
+    between = recent_prefix[heading_idx + len("郵便番号") :]
+    return __POSTAL_HEADING_CONNECTOR_PATTERN.fullmatch(between) is not None
 
 
 def __convert_kanji_numeral_sequences(text: str) -> str:
@@ -3489,7 +3536,13 @@ def __normalize_phone_postal_address_floor(text: str) -> str:
     ## 「郵便番号」の見出しと数字の組を渡し、「イチマルヨンノハチマルイチイチ」の「ノ」と「マル」の読みはコアに任せる
     def convert_postal_with_symbol(match: re.Match[str]) -> str:
         last4 = match.group(2) or match.group(3)
-        return f"郵便番号{match.group(1)}{__NUMBER_GROUP_SEPARATOR_PLACEHOLDER}{last4}{_MARKER}"
+        # 直前に見出しの「郵便番号」が直接続いている場合は重複読みを避けて見出しを省く
+        heading = (
+            ""
+            if __has_preceding_postal_heading(match.string, match.start())
+            else "郵便番号"
+        )
+        return f"{heading}{match.group(1)}{__NUMBER_GROUP_SEPARATOR_PLACEHOLDER}{last4}{_MARKER}"
 
     text = __POSTAL_CODE_WITH_SYMBOL_PATTERN.sub(convert_postal_with_symbol, text)
 
@@ -3578,7 +3631,7 @@ def __normalize_phone_postal_address_floor(text: str) -> str:
     # カタカナで終わる建物名（フォレストタワー等）の直後に番号が続くと分かち書き境界が曖昧になり、OpenJTalk のアクセント推定が不安定になるため
     ## 号室の番号は数字のまま渡し、コアに3桁は桁読み（805→ハチマルゴ）、4桁は位取り（1001→センイチ）で読ませる
     def convert_room_number_goushitsu(match: re.Match[str]) -> str:
-        return f"'{match.group(1)}号室"
+        return f"{__INTERNAL_PAUSE_PLACEHOLDER}{match.group(1)}号室"
 
     text = __ROOM_NUMBER_GOUSHITSU_PATTERN.sub(convert_room_number_goushitsu, text)
 
@@ -3588,7 +3641,7 @@ def __normalize_phone_postal_address_floor(text: str) -> str:
         digits = match.group(1)
         if has_address_context(text[: match.start()]) is False:
             return match.group(0)
-        return f"'{convert_room_number_digits(digits)}号"
+        return f"{__INTERNAL_PAUSE_PLACEHOLDER}{convert_room_number_digits(digits)}号"
 
     text = __ROOM_NUMBER_GOU_PATTERN.sub(convert_room_number_gou, text)
 
@@ -3610,7 +3663,7 @@ def __normalize_phone_postal_address_floor(text: str) -> str:
         # 建物名の直後の番号は、号室も号も付かないのでコアには部屋番号の文脈が伝わらない
         ## 数字のまま渡すと4桁は「サンゼンニヒャクヨンジューハチ」と位取りで読まれるので、4桁までを桁読みの漢数字にする
         return prefix_char + "・".join(
-            f"'{part.translate(__DIGIT_TO_KANJI_TRANSLATE_TABLE) if len(part) <= 4 else part}"
+            f"{__INTERNAL_PAUSE_PLACEHOLDER}{part.translate(__DIGIT_TO_KANJI_TRANSLATE_TABLE) if len(part) <= 4 else part}"
             for part in digits.split("・")
         )
 
@@ -3637,9 +3690,11 @@ def __normalize_phone_postal_address_floor(text: str) -> str:
     # これにより TTS で「郵便番号304-0002,茨城県」のようにポーズが入り自然な読み上げになる
     # 読点は「、」で書き、最後の replace_punctuation() で音素用の「,」にする (解析用テキストで直前の数字の桁区切りと取り違えられないようにするため)
     # ビル名の直後のスペース等はマーカーがないため変換されず、replace_punctuation() で消える
-    # 数字 + マーカー + スペース + 数字 は、後段で数字が連結されないよう先に ' に変換する
+    # 数字 + マーカー + スペース + 数字 は、後段で数字が連結されないよう先に内部ポーズ仮文字へ変換する
     # 例: 「試合結果5の3の2 309号」相当の内部表現 -> 「試合結果5の3の2'309号」
-    text = __DIGIT_MARKER_SPACE_DIGIT_PATTERN.sub(r"\1'\2", text)
+    text = __DIGIT_MARKER_SPACE_DIGIT_PATTERN.sub(
+        rf"\1{__INTERNAL_PAUSE_PLACEHOLDER}\2", text
+    )
     ## 「0120-123-456 100円」のように後ろに数が続く読点は、桁区切りと取り違えられないよう仮置きの読点にする
     text = __MARKER_SPACE_PATTERN.sub(
         lambda m: (
@@ -4120,9 +4175,21 @@ def __convert_english_to_katakana(text: str) -> str:
                 # 3文字未満のアルファベットパーツは信頼性が低いため、分割をキャンセルする
                 # 2文字以下の英単語（例: "Ha" → "ハー"）は複合語の一部として分割すると
                 # 不自然な読みになることが多い（例: "KonoHa" → "コノハー" ではなく "コノハ" が正解）
-                # ただし、数字のみで構成されるパーツ（例: "4", "3"）は長さチェックの対象外とする
-                # （例: "GPT4Turbo" → "GPT" + "4" + "Turbo" の分割を許可する）
-                if len(part) < 3 and not part.isdigit():
+                # ただし、数字のみで構成されるパーツ（例: "4", "3"）や、
+                # 2文字の全大文字で一般英単語と衝突しない既知略語（例: "FullHD" の "HD"、"WebUI" の "UI"）は許可する
+                ## 小文字キーに別の読みがある語（例: "US"/"us"="アス"、"IN"/"in"="イン"）は "JoinUS" 等の誤分割を防ぐため除外する
+                is_known_upper_acronym = (
+                    len(part) == 2
+                    and all(c.isupper() for c in part)
+                    and part in KATAKANA_MAP
+                    and KATAKANA_MAP.get(part.lower(), KATAKANA_MAP[part])
+                    == KATAKANA_MAP[part]
+                )
+                if (
+                    len(part) < 3
+                    and not part.isdigit()
+                    and is_known_upper_acronym is False
+                ):
                     all_parts_converted = False
                     break
 
@@ -4610,6 +4677,8 @@ def replace_punctuation(
 
     # Irodori-TTS 向けには異なる正規化ルールを適用
     if for_irodori is True:
+        # 対になった半角ダブルクォートを先に鉤括弧ペアへ変換し、閉じ側まで「になるのを防ぐ
+        text = __IRODORI_DOUBLE_QUOTE_PAIR_PATTERN.sub(r"「\1」", text)
 
         def _replace_irodori_symbol(match: re.Match[str]) -> str:
             matched = match.group()
@@ -4622,9 +4691,12 @@ def replace_punctuation(
             _replace_irodori_symbol, text
         )
         # 英単語変換で ' に潰された引用符ペアを鉤括弧へ戻す
+        ## 内部挿入したポーズ記号はまだ __INTERNAL_PAUSE_PLACEHOLDER のため巻き込まれない
         replaced_text = __IRODORI_STRAIGHT_QUOTE_PAIR_PATTERN.sub(
             r"「\1」", replaced_text
         )
+        # 引用符変換を終えてから内部ポーズ仮文字を "'" へ戻す
+        replaced_text = replaced_text.replace(__INTERNAL_PAUSE_PLACEHOLDER, "'")
         return (
             __IRODORI_ANALYSIS_PUNCTUATION_CLEANUP_PATTERN
             if for_analysis is True
@@ -4633,6 +4705,9 @@ def replace_punctuation(
             lambda match: _remove_unreadable_symbols(match, replaced_text),
             replaced_text,
         )
+
+    # 通常経路では内部ポーズ仮文字をそのまま "'" へ戻す
+    text = text.replace(__INTERNAL_PAUSE_PLACEHOLDER, "'")
 
     # 句読点を辞書で置換
     ## 解析用テキストでは、「,」「.」になる句読点を「、」「。」のまま残し、数と数の間の中黒は「・」のまま残す

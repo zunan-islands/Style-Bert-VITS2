@@ -1981,7 +1981,7 @@ def test_normalize_text_open_ended_rates_and_half_durations(
         ("“100円〜”", "'100円から'", "「100円から」"),
         ("‘100円〜’", "'100円から'", "「100円から」"),
         ("'100円〜'", "'100円から'", "「100円から」"),
-        ('"100円〜"', "'100円から'", "「100円から「"),
+        ('"100円〜"', "'100円から'", "「100円から」"),
         ("“100円〜”、相談可", "'100円から',相談可", "「100円から」、相談可"),
         ("‘10時〜’", "'10時から'", "「10時から」"),
         ("“27万〜”", "'27万から'", "「27万から」"),
@@ -3503,7 +3503,7 @@ def test_normalize_text_phone_numbers():
         (
             "石田ハイツ101・102",
             "石田ハイツ'一〇一,'一〇二",
-            "石田ハイツ「一〇一、」一〇二",
+            "石田ハイツ'一〇一、'一〇二",
         ),
         (
             "石田ハイツ101-102",
@@ -4020,7 +4020,7 @@ def test_normalize_text_figure_and_section_numbers_are_not_addresses(
         (
             "石田ハイツ101・102",
             "石田ハイツ'一〇一,'一〇二",
-            "石田ハイツ「一〇一、」一〇二",
+            "石田ハイツ'一〇一、'一〇二",
         ),
         (
             "東京都港区赤坂1-2-3-405",
@@ -7235,3 +7235,129 @@ def test_normalize_text_complex_marketing_showcase(
     """
 
     assert normalize_text(input_text) == expected_text
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_default", "expected_irodori"),
+    [
+        # 対になった半角ダブルクォートが for_irodori=True でも開閉の鉤括弧ペアへ変換される
+        (
+            '彼は"はい"と答えた',
+            "彼は'はい'と答えた",
+            "彼は「はい」と答えた",
+        ),
+        # 半角 " とスマートクォート ” が混ざる引用で、次の引用の開き括弧を奪わない
+        (
+            '彼は"はい”と答え、彼女は"いいえ”と答えた',
+            "彼は'はい'と答え,彼女は'いいえ'と答えた",
+            "彼は「はい」と答え、彼女は「いいえ」と答えた",
+        ),
+        # 閉じ忘れた " が文境界を跨いで次の正常な引用を壊さない
+        (
+            '彼は"はい。次は"いいえ"です。',
+            "彼は'はい.次は'いいえ'です.",
+            "彼は「はい。次は「いいえ」です。",
+        ),
+        # 内部生成した複数のポーズ記号が引用符ペアとして鉤括弧へ誤変換されない
+        (
+            "101号室と102号室を確認",
+            "'101号室と'102号室を確認",
+            "'101号室と'102号室を確認",
+        ),
+        (
+            "石田ハイツ101・102です。",
+            "石田ハイツ'一〇一,'一〇二です.",
+            "石田ハイツ'一〇一、'一〇二です。",
+        ),
+        # 直前に見出しの「郵便番号」が直接続いている場合は 〒 / 〶 を重複展開しない
+        (
+            "郵便番号〒211-0051です。",
+            "郵便番号211-0051です.",
+            "郵便番号211-0051です。",
+        ),
+        (
+            "郵便番号:〒100-0001です。",
+            "郵便番号,100-0001です.",
+            "郵便番号、100-0001です。",
+        ),
+        (
+            "郵便番号は〒100-0001です。",
+            "郵便番号は100-0001です.",
+            "郵便番号は100-0001です。",
+        ),
+        # 文境界や説明語を挟む「郵便番号」の後ろでは 〒 / 〶 の展開を維持する
+        (
+            "郵便番号は別紙です。〒100-0001です。",
+            "郵便番号は別紙です.郵便番号100-0001です.",
+            "郵便番号は別紙です。郵便番号100-0001です。",
+        ),
+        (
+            "郵便番号は別紙です.〒100-0001です。",
+            "郵便番号は別紙です.郵便番号100-0001です.",
+            "郵便番号は別紙です。郵便番号100-0001です。",
+        ),
+        (
+            "郵便番号は別紙です.〶です。",
+            "郵便番号は別紙です.郵便番号です.",
+            "郵便番号は別紙です。郵便番号です。",
+        ),
+        (
+            "郵便番号を示す記号は〒です。",
+            "郵便番号を示す記号は郵便番号です.",
+            "郵便番号を示す記号は郵便番号です。",
+        ),
+        (
+            "郵便番号を示す記号は〶です。",
+            "郵便番号を示す記号は郵便番号です.",
+            "郵便番号を示す記号は郵便番号です。",
+        ),
+        # CamelCase の2文字全大文字既知略語 (FullHD / WebUI) を展開し、一般英単語と衝突する語は誤分割しない
+        ("FullHD映像", "フルエイチディー映像", "フルエイチディー映像"),
+        ("WebUIを起動", "ウェブユーアイを起動", "ウェブユーアイを起動"),
+        ("JoinUS", "ジョイナス", "ジョイナス"),
+        ("CheckIN", "チェキン", "チェキン"),
+        ("KonoHa", "コノハ", "コノハ"),
+    ],
+)
+def test_normalize_text_quotes_internal_pause_postal_dedup_and_short_upper_acronyms(
+    text: str,
+    expected_default: str,
+    expected_irodori: str,
+) -> None:
+    """
+    半角ダブルクォートの開閉ペア・複数内部ポーズ記号の非誤爆・郵便番号見出しの重複除去・
+    CamelCase 内の2文字全大文字既知略語が通常経路と Irodori 経路の双方で正しく正規化されることを確認する。
+    """
+
+    assert normalize_text(text, for_irodori=False) == expected_default
+    assert normalize_text(text, for_irodori=True) == expected_irodori
+
+
+@pytest.mark.parametrize("for_irodori", [False, True])
+def test_normalize_text_return_details_preserves_preceding_postal_heading(
+    for_irodori: bool,
+) -> None:
+    """
+    直前に「郵便番号」見出しがある 〒 / 〶 で return_details=True を指定しても、
+    変換区間が直前の「郵便番号」を侵食せず原文復元が保たれることを確認する。
+    """
+
+    res_postal = normalize_text(
+        "郵便番号〒211-0051です。", for_irodori=for_irodori, return_details=True
+    )
+    assert len(res_postal.details) == 1
+    detail = res_postal.details[0]
+    assert detail.original_text == "〒211-0051"
+    assert detail.normalized_text == "211-0051"
+    assert detail.normalized_start == 4
+    assert detail.normalized_end == 12
+
+    res_mark = normalize_text(
+        "郵便番号〶です。", for_irodori=for_irodori, return_details=True
+    )
+    assert len(res_mark.details) == 1
+    mark_detail = res_mark.details[0]
+    assert mark_detail.original_text == "〶"
+    assert mark_detail.normalized_text == ""
+    assert mark_detail.normalized_start == 4
+    assert mark_detail.normalized_end == 4
