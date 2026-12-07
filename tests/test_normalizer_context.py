@@ -28,6 +28,9 @@ from style_bert_vits2.nlp.japanese.normalizer import normalize_text
         ("LAに着く", "エルエー"),
         ("海・空港", "カイクーコー"),
         ("小豆・水", "アズキミズ"),
+        ("開催日時・場所", "カイサイニチジバショ"),
+        ("日当たり・水はけ", "ヒアタリミズハケ"),
+        ("なな・はち・なな", "ナナハチナナ"),
         ("上・下流コスト", "ジョーカリューコスト"),
         ("上・下水道", "ジョーゲスイドー"),
         ("遺伝・加齢", "イデンカレー"),
@@ -144,6 +147,129 @@ def test_normalizer_keeps_dictionary_boundaries_for_analysis(
     result = normalize_text(text, return_analysis_text=True)
     assert result.text == speech_text
     assert result.analysis_text == analysis_text
+
+
+@pytest.mark.parametrize("for_irodori", [False, True])
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("図書カードの有効期限は05/28（木）です。", "5月28日木曜日"),
+        ("図書カードの有効期限は05/28(木)です。", "5月28日木曜日"),
+        ("図書カードの有効期限は05/28 木曜です。", "5月28日木曜"),
+        ("カードの有効期限（MM/YY）は05／28です。", "2028年5月"),
+        ("クレジットカードの有効期限は05/28です。", "2028年5月"),
+    ],
+)
+def test_weekday_distinguishes_calendar_date_from_card_expiry(
+    text: str, expected: str, for_irodori: bool
+) -> None:
+    """曜日を手掛かりに、同じ月日表記を暦日とカードの月年に読み分ける。"""
+
+    assert expected in normalize_text(text, for_irodori=for_irodori)
+
+
+@pytest.mark.parametrize("for_irodori", [False, True])
+@pytest.mark.parametrize(
+    ("unit", "pronunciation"),
+    [
+        ("V", "ボルト"),
+        ("mV", "ミリボルト"),
+        ("kV", "キロボルト"),
+        ("A", "アンペア"),
+        ("mA", "ミリアンペア"),
+        ("W", "ワット"),
+        ("kW", "キロワット"),
+        ("Hz", "ヘルツ"),
+        ("kHz", "キロヘルツ"),
+        ("MHz", "メガヘルツ"),
+        ("GHz", "ギガヘルツ"),
+        ("Ω", "オーム"),
+        ("℃", "ド"),
+        ("°C", "ド"),
+        ("%", "パーセント"),
+        ("dB", "デシベル"),
+        ("g", "グラム"),
+        ("kg", "キログラム"),
+        ("mg", "ミリグラム"),
+        ("mL", "ミリリットル"),
+        ("L", "リットル"),
+        ("cm", "センチメートル"),
+        ("m", "メートル"),
+        ("mm", "ミリメートル"),
+        ("km", "キロメートル"),
+        ("h", "ジカン"),
+        ("min", "フン"),
+        ("s", "ビョー"),
+    ],
+)
+def test_hyphen_before_quantity_with_unit_is_spoken_as_range(
+    unit: str, pronunciation: str, for_irodori: bool
+) -> None:
+    """計測値の範囲を、両方の数字と単位を発音して読む。"""
+
+    result = normalize_text(
+        f"5-12{unit}", for_irodori=for_irodori, return_analysis_text=True
+    )
+    assert (
+        pyopenjtalk.g2p(result.analysis_text, kana=True)
+        == f"ゴカラジューニ{pronunciation}"
+    )
+
+
+@pytest.mark.parametrize("for_irodori", [False, True])
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("気温は-5-3℃", "気温はマイナス5から3度"),
+        ("設定温度は-10--5℃", "設定温度はマイナス10からマイナス5度"),
+        ("端子は5V-12V", "端子は5Vから12V"),
+        ("電話は03-1234-5678", "電話は03-1234-5678"),
+        ("東京都千代田区1-2-3", "東京都千代田区1の2の3"),
+        ("型番はRX-78-2", "型番はRX782"),
+        ("ISO 8601-1:2019", "アイエスオー8601ハイフン1コロン二千十九"),
+    ],
+)
+def test_hyphen_distinguishes_unit_ranges_from_other_number_notations(
+    text: str, expected: str, for_irodori: bool
+) -> None:
+    """範囲では符号を保持し、電話・住所・型番・規格番号はそれぞれの読みで渡す。"""
+
+    assert normalize_text(text, for_irodori=for_irodori) == expected
+
+
+@pytest.mark.parametrize("for_irodori", [False, True])
+@pytest.mark.parametrize(
+    "counter",
+    [
+        "カップ",
+        "錠",
+        "包",
+        "袋",
+        "本",
+        "枚",
+        "個",
+        "粒",
+        "滴",
+        "杯",
+        "合",
+        "さじ",
+        "大さじ",
+        "小さじ",
+        "ml",
+        "g",
+        "kg",
+        "cc",
+        "時間",
+    ],
+)
+def test_fraction_range_before_measure_is_not_read_as_date(
+    counter: str, for_irodori: bool
+) -> None:
+    """両端を分量として読み、後続する助数詞で暦日との区別を付ける。"""
+
+    assert "二ぶんの一から1" in normalize_text(
+        f"1回1/2〜1{counter}を使う", for_irodori=for_irodori
+    )
 
 
 def test_normalizer_distinguishes_ellipsis_from_version_separator() -> None:
@@ -565,13 +691,24 @@ def test_normalizer_context_details_restore_source(for_irodori: bool) -> None:
         ("Ubuntu 22.04.1", "ウブンツ22.04.1", ["22.04.1"], ["Ubuntu"]),
         ("Next.js 20.11.1", "ネクストジェイエス20.11.1", ["20.11.1"], ["Next.js"]),
         ("List<String>型", "リスト<ストリング>型", ["<", ">"], []),
+        ("List<int>型", "リスト<イント>型", ["<", ">"], []),
+        ("Vec<u8>", "ベック<ユーエイト>", ["<", ">"], []),
+        ("Map<string, int>", "マップ<ストリング、イント>", ["<", ">"], []),
         (
             "Map<String,List<Integer>>型",
             "マップ<ストリング、リスト<インテジャー>>型",
             ["<", "<", ">", ">"],
             [],
         ),
-        ("$2K〜$3K", "$2Kから$3K", ["$2K", "$3K"], []),
+        ("$2K〜$3K", "二千ドルから三千ドル", [], ["$2K", "〜", "$3K"]),
+        ("年会費は$2K〜$3K", "年会費は二千ドルから三千ドル", [], ["$2K", "〜", "$3K"]),
+        (
+            "予算は$2K ～ $3Kです。",
+            "予算は二千ドルから三千ドルです。",
+            [],
+            ["$2K", " ～ ", "$3K"],
+        ),
+        ("九十九（同十一）年", "九十九（同十一）年", [], []),
         ("前年同期比▲$1.2M", "前年同期比▲$1.2M", ["▲$1.2M"], []),
         ("カード有効期限は05/28", "カード有効期限は05/28", ["05/28"], []),
         ("密度は1g/cm³", "密度は1グラムマイ立方センチメートル", [], ["1g/cm³"]),

@@ -309,7 +309,9 @@ __NUMBER_COMPARISON_PATTERN = re.compile(
     rf"(?:\s*(?:{__COMPARISON_OPERATOR})\s*[+−-]?{__COMPARISON_TERM})+(?![A-Za-z0-9_]|\.\d)"
 )
 # 型名に続き、型引数の開始と終了が揃う山括弧を比較式の前に識別する
-__TYPE_ARGUMENT_NAME = r"[A-Z][A-Za-z0-9_]*(?:\.[A-Z][A-Za-z0-9_]*)*"
+__GENERIC_TYPE_NAME = r"[A-Z][A-Za-z0-9_]*(?:\.[A-Z][A-Za-z0-9_]*)*"
+# ジェネリクス型引数の型名を表すパターン断片
+__TYPE_ARGUMENT_NAME = r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*"
 # 入れ子の山括弧と配列接尾辞「[]」を含み得るジェネリクス型引数の1項を表すパターン断片
 __TYPE_ARGUMENT = (
     rf"{__TYPE_ARGUMENT_NAME}(?:<[ \t]*{__TYPE_ARGUMENT_NAME}"
@@ -317,7 +319,7 @@ __TYPE_ARGUMENT = (
 )
 # 型名に続き、開閉が揃ったジェネリクス型引数全体 (「List<String>」「Map<String, List<Int>>」など) を比較式の前に検出するパターン
 __GENERIC_TYPE_PATTERN = re.compile(
-    rf"(?<![A-Za-z0-9_.]){__TYPE_ARGUMENT_NAME}<[ \t]*{__TYPE_ARGUMENT}"
+    rf"(?<![A-Za-z0-9_.]){__GENERIC_TYPE_NAME}<[ \t]*{__TYPE_ARGUMENT}"
     rf"(?:[ \t]*,[ \t]*{__TYPE_ARGUMENT})*[ \t]*>(?![A-Za-z0-9_>=])"
 )
 # 英字1文字の元号略記で書かれた和暦年月日 (「R6.1.1」「H31.4.30」) を検出するパターン
@@ -372,7 +374,9 @@ __SPOON_FRACTION_PATTERN = re.compile(r"(小さじ|大さじ)\s*(\d+)分(\d+)(?!
 ## 「株主」「合唱」と紛れる「株」「合」などは数えず、「1/2 個人面談」の「個人」も除外する
 ## レシピで最もよく使う「本」は、直後が漢字でないときと「本分」のときだけ数え、「本番」「本日」「本社」は除外する
 __FRACTION_QUANTITY_PATTERN = re.compile(
-    r"[ \u3000]*(?:カップ|個(?!人)|枚|パック|杯|袋|切れ|かけ|片|房|缶|玉|本(?:分|(?![一-龯々])))"
+    r"[ \t\u3000]*(?:カップ|個(?!人)|枚|パック|杯|袋|切れ|かけ|片|房|缶|玉"
+    r"|本(?:分|(?![一-龯々]))|(?:錠|包|粒|滴|合)(?:分|(?![一-龯々]))|(?:大|小)?さじ"
+    r"|時間(?!割|帯)|分間|日間|週間)"
 )
 # 「小さじ1/2」「約1/2」「1と1/2」の計量の語を検出し、「契約」のように漢字に続く「約」は除外する
 __FRACTION_MEASURE_PREFIX_PATTERN = re.compile(
@@ -570,6 +574,8 @@ __CARD_EXPIRY_PATTERN = re.compile(
     r"|(?:有効期限[ \t\u3000]*)?[（(]?(?i:MM\s*/\s*YY)[)）]?)"
     r"[ \t\u3000]*(?:は|が|[:：=])?[ \t\u3000]*)"
     r"(?P<expiry>(?P<month>0[1-9]|1[0-2])/(?P<year>[0-9]{2}))(?![0-9/]|\.\d)"
+    # 曜日を伴う月日は、カードの有効期限でも暦日として読む
+    r"(?![ \t\u3000]*(?:[（(][月火水木金土日](?:曜(?:日)?)?[)）]|[月火水木金土日]曜))"
 )
 # ISO / ISO/IEC の規格番号 (「ISO 8601」「ISO/IEC 27001-1:2022」など) を検出し、区切り記号を含めて読むパターン
 __ISO_STANDARD_PATTERN = re.compile(
@@ -1158,6 +1164,7 @@ __UNIT_MAP = {
     "kB": "キロバイト",
     "KiB": "キビバイト",
     "B": "バイト",
+    "kV": "キロボルト",
     "mA": "ミリアンペア",
     "kA": "キロアンペア",
     "A": "アンペア",
@@ -1173,6 +1180,7 @@ __UNIT_MAP = {
     "t": "トン",
     "d": "日",
     "h": "時間",
+    "min": "分",
     "s": "秒",
     "ms": "ミリ秒",
     "μs": "マイクロ秒",
@@ -1265,10 +1273,17 @@ __UNIT_PATTERN = re.compile(
 )
 # 分数や分数範囲の直後に単位が続くか (「1/2kg」「1/4-1/2mL」など) を判定するパターン
 __UNIT_AFTER_FRACTION = re.compile(rf"[ \t\u3000]*{__UNIT_EXPRESSION}")
+# コアが発音を持つ単位と、後段で記号から読みへ変わる単位も範囲の判定に含める
+__RANGE_UNIT = (
+    rf"(?:{__UNIT_EXPRESSION}|(?:m?V|kW|mW|W|[kM]?Ω|dB){__UNIT_END}"
+    r"|℃|℉|°[ \t]*[CcFf](?![A-Za-z0-9])|%)"
+)
 # 少なくとも片方に単位が付く数値どうしをハイフンでつないだ範囲・減算表記 (「10-20kg」「-5℃-10℃」「5kg - 2kg」など) を検出するパターン
 __UNIT_HYPHEN_RANGE_PATTERN = re.compile(
-    rf"(?<![A-Za-z0-9./])(?<![0-9]-)(?P<start>{__NUMERIC_QUANTITY})[ \t\u3000]*"
-    rf"[-‐–][ \t\u3000]*(?P<end>{__NUMERIC_QUANTITY}[ \t\u3000]*{__UNIT_EXPRESSION})"
+    rf"(?<![A-Za-z0-9./+−‐–-])(?P<start_sign>[+−-]?)(?P<start>{__NUMERIC_QUANTITY}(?P<start_unit>[ \t\u3000]*{__RANGE_UNIT})?)"
+    rf"[ \t\u3000]*[-‐–][ \t\u3000]*"
+    rf"(?P<end_sign>[+−-]?)(?P<end>{__NUMERIC_QUANTITY}(?(start_unit)(?:[ \t\u3000]*{__RANGE_UNIT})?|[ \t\u3000]*{__RANGE_UNIT}))"
+    r"(?![A-Za-z0-9./]|[-−‐–][0-9])"
 )
 # 単位を伴う分数 (「1/2kg」「3/4L」など) を詳細区間の候補として1まとまりで検出するパターン
 __FRACTION_WITH_UNIT_PATTERN = re.compile(
@@ -1978,7 +1993,25 @@ __IRODORI_ANALYSIS_PUNCTUATION_CLEANUP_PATTERN = re.compile(
 )
 
 
-def __normalize_kanji_and_separators(text: str) -> str:
+def has_acceptance_list_context(text: str) -> bool:
+    """
+    行頭の丸を可否の判定として読む文脈があるかを返す。
+
+    Args:
+        text (str): 改行を含む正規化前の本文
+
+    Returns:
+        bool: 可否の見出し、凡例、またはバツで始まる行がある場合は True
+    """
+
+    return (
+        re.search(r"(?m)^[ \t\u3000]*[×✖⨯❌][ \t\u3000]*\S", text) is not None
+        or re.search(r"(?:可否|○[ \t\u3000]*[:：=][ \t\u3000]*(?:使用)?可)", text)
+        is not None
+    )
+
+
+def __normalize_kanji_and_separators(text: str, *, is_acceptance_list: bool) -> str:
     """
     漢数字の数列表記・ゼロの表記揺れ・数字間の長音記号を正規化する。
 
@@ -1998,6 +2031,7 @@ def __normalize_kanji_and_separators(text: str) -> str:
 
     Args:
         text (str): 正規化するテキスト
+        is_acceptance_list (bool): 行頭の丸を可否の判定として読む場合は True
 
     Returns:
         str: 正規化されたテキスト
@@ -2006,11 +2040,7 @@ def __normalize_kanji_and_separators(text: str) -> str:
     # 行頭の白丸の後に空白や漢数字で始まる語が続くときは、箇条書きの記号として落とす
     ## 番号や数量を表すゼロ、伏せ字、正誤のマルとして使う白丸は後段に渡す
     # 対になるバツの行がある一覧では、空白付きの白丸を可否の判定として読む
-    if (
-        re.search(r"(?m)^[ \t\u3000]*[×✖⨯❌][ \t\u3000]*\S", text) is None
-        and re.search(r"(?:可否|○[ \t\u3000]*[:：=][ \t\u3000]*(?:使用)?可)", text)
-        is None
-    ):
+    if is_acceptance_list is False:
         text = re.sub(
             r"(?m)^[ \t\u3000]*[○◯][ \t\u3000]+(?=[ぁ-んァ-ヿ一-龯])",
             "",
@@ -2115,6 +2145,7 @@ def normalize_text(
     text: str,
     *,
     for_irodori: bool = False,
+    is_acceptance_list: bool = False,
     return_details: Literal[False] = False,
     return_analysis_text: Literal[False] = False,
 ) -> str: ...
@@ -2125,6 +2156,7 @@ def normalize_text(
     text: str,
     *,
     for_irodori: bool = False,
+    is_acceptance_list: bool = False,
     return_details: Literal[True],
     return_analysis_text: bool = False,
 ) -> NormalizationResult: ...
@@ -2135,6 +2167,7 @@ def normalize_text(
     text: str,
     *,
     for_irodori: bool = False,
+    is_acceptance_list: bool = False,
     return_details: bool = False,
     return_analysis_text: Literal[True],
 ) -> NormalizationResult: ...
@@ -2144,6 +2177,7 @@ def normalize_text(
     text: str,
     *,
     for_irodori: bool = False,
+    is_acceptance_list: bool = False,
     return_details: bool = False,
     return_analysis_text: bool = False,
 ) -> str | NormalizationResult:
@@ -2176,6 +2210,7 @@ def normalize_text(
         for_irodori (bool): Irodori-TTS 向けの正規化ルールを適用するかどうか。
             True のときはテキストエンコーダー入力用に、句読点・括弧・疑問符等を
             全角役物 (、。！？「」… 等) に変換し、通常の日本語文章に近い形にする。
+        is_acceptance_list (bool): 可否一覧を行ごとに正規化する場合に、本文全体から判定した文脈を渡す
         return_details (bool): 発話内容を置換した区間の由来も返すかどうか
         return_analysis_text (bool): pyopenjtalk の形態素解析に渡す解析用テキストも返すかどうか
             解析用テキストは句読点を「、」「。」に戻し、括弧と辞書照合に必要な中黒も残す
@@ -2297,7 +2332,9 @@ def normalize_text(
     # __replace_symbols() より前に実行する必要がある（さもなければ __replace_symbols() 内の
     # 指数変換 (num2words) が生成した漢数字（零点零零零零零一二三の「一二三」等）まで
     # 半角数字に変換されてしまう）
-    text = __normalize_kanji_and_separators(text)
+    text = __normalize_kanji_and_separators(
+        text, is_acceptance_list=is_acceptance_list or has_acceptance_list_context(text)
+    )
 
     # 電話番号の前の独立した「問　03・5436・9600」は「問」を「トイ」へ変換し、問い合わせ見出しの読みを固定
     text = re.sub(
@@ -2587,7 +2624,7 @@ def normalize_text(
         readings = iter(address_readings)
         res = re.sub(__ADDRESS_LITERAL_PLACEHOLDER, lambda _: next(readings), res)
 
-    # 中黒をまたぐ辞書語と、読点にすると同じ語の読みが変わる箇所だけ中黒を残す
+    # 中黒を読点に替え、辞書で選ばれた語のまとまりと読みを比較する
     word_middle_dot_positions: set[int] = set()
     if "・" in res and (for_irodori or return_analysis_text or return_details):
         number_positions = {
@@ -2611,17 +2648,29 @@ def normalize_text(
                 ]
 
             dotted_words = dictionary_words(res)
-            for position in word_positions:
+            dotted_spans = [span for span, _ in dotted_words]
+            for position in sorted(word_positions):
                 if any(start < position < end - 1 for (start, end), _ in dotted_words):
                     word_middle_dot_positions.add(position)
                     continue
-                comma_words = dictionary_words(
-                    res[:position] + "、" + res[position + 1 :]
+                comma_text = res[:position] + "、" + res[position + 1 :]
+                comma_words = dictionary_words(comma_text)
+                comma_spans = [span for span, _ in comma_words]
+                comma_starts = {start for start, _ in comma_spans}
+                comma_ends = {end for _, end in comma_spans}
+                # 外側の境界が同じで「日時」などの内部だけが分かれる場合は、中黒で辞書語を保つ
+                ## 外側の境界まで変わるときは別の複合語を選んでいるため、単語の分割とは区別する
+                splits_word = any(
+                    (start == position + 1 or end == position)
+                    and start in comma_starts
+                    and end in comma_ends
+                    and (start, end) not in comma_spans
+                    for (start, end), _ in dotted_words
                 )
-                # 読点で「加齢」が1語に戻る場合はその境界を採用し、同じ語の読みだけが変わる「小豆・水」は中黒を保つ
-                if dotted_words != comma_words and [
-                    span for span, _ in dotted_words
-                ] == [span for span, _ in comma_words]:
+                changes_reading = (
+                    dotted_spans == comma_spans and dotted_words != comma_words
+                )
+                if splits_word is True or changes_reading is True:
                     word_middle_dot_positions.add(position)
 
     def finalize(punctuated_text: str) -> str:
@@ -2643,6 +2692,7 @@ def normalize_text(
         replace_punctuation(
             res,
             for_irodori=for_irodori,
+            keep_ascii_angle_brackets=False,
             word_middle_dot_positions=word_middle_dot_positions
             if for_irodori
             else None,
@@ -2658,6 +2708,7 @@ def normalize_text(
             res,
             for_irodori=for_irodori,
             for_analysis=True,
+            keep_ascii_angle_brackets=False,
             word_middle_dot_positions=word_middle_dot_positions,
         )
     )
@@ -3036,8 +3087,31 @@ def __collect_normalization_details(
         if normalized_context.endswith("から"):
             candidates.append((match.start("number"), match.end(), "number", 23))
 
-    # 単位・日時の略記は元のパターンで照合し、展開後に「から」と読まれる波ダッシュまで区間を伸ばす
+    # 倍率付きの通貨は、元の記号列に戻すとコアが通貨として読めないため、範囲の両端と区切りの転写を保つ
+    currency_range_separator_starts: set[int] = set()
+    previous_amount: re.Match[str] | None = None
+    for amount in __CURRENCY_MAGNITUDE_PATTERN.finditer(search_text):
+        if (
+            previous_amount is not None
+            and re.fullmatch(
+                r"[ \t\u3000]*[〜～~][ \t\u3000]*",
+                search_text[previous_amount.end() : amount.start()],
+            )
+            is not None
+        ):
+            separator = (previous_amount.end(), amount.start())
+            currency_range_separator_starts.add(separator[0])
+            candidates.extend(
+                (start, end, "transliteration", 0)
+                for start, end in (previous_amount.span(), separator, amount.span())
+            )
+            contextual_readings[separator] = "から"
+        previous_amount = amount
+
+    # 単位・日時の略記は元のパターンで照合し、終点のない波ダッシュを直前の単位の区間に含める
     for start, end, _category, _priority in tuple(candidates):
+        if end in currency_range_separator_starts:
+            continue
         suffix = __OPEN_ENDED_RANGE_SUFFIX_PATTERN.match(search_text, end)
         if suffix is not None:
             range_end = suffix.end()
@@ -3046,20 +3120,6 @@ def __collect_normalization_details(
             )
             if normalized_range.endswith("から"):
                 candidates.append((start, range_end, "number", 23))
-
-    currency_range_separators: set[tuple[int, int]] = set()
-    previous_amount_end: int | None = None
-    for amount in __CURRENCY_MAGNITUDE_PATTERN.finditer(search_text):
-        if (
-            previous_amount_end is not None
-            and re.fullmatch(
-                r"[ \t\u3000]*[〜～~][ \t\u3000]*",
-                search_text[previous_amount_end : amount.start()],
-            )
-            is not None
-        ):
-            currency_range_separators.add((previous_amount_end, amount.start()))
-        previous_amount_end = amount.end()
 
     details: list[NormalizationDetail] = []
     occupied_until = 0
@@ -3093,12 +3153,8 @@ def __collect_normalization_details(
             if details
             else (0, 0)
         )
-        before_norm = (
-            "から"
-            if (anchor_original_end, start) in currency_range_separators
-            else normalize_text(
-                original_text[anchor_original_end:start], for_irodori=for_irodori
-            )
+        before_norm = normalize_text(
+            original_text[anchor_original_end:start], for_irodori=for_irodori
         )
         normalized_start = anchor_normalized_end + len(before_norm)
         # × の「かける」は前後の文字で決まるので、前後1文字を含めて変換し中央の読みを取る
@@ -3958,7 +4014,15 @@ def __replace_symbols(
         ),
         text,
     )
-    text = __UNIT_HYPHEN_RANGE_PATTERN.sub(r"\g<start>から\g<end>", text)
+    # 数値の符号は両端の発音に残し、範囲のハイフンを「から」に替える
+    sign_readings = {"-": "マイナス", "−": "マイナス", "+": "プラス", "": ""}
+    text = __UNIT_HYPHEN_RANGE_PATTERN.sub(
+        lambda match: (
+            f"{sign_readings[match['start_sign']]}{match['start']}から"
+            f"{sign_readings[match['end_sign']]}{match['end']}"
+        ),
+        text,
+    )
 
     # 範囲全体の前後にある計量・割合・単位の手掛かりから、両端を分数として読むか判定して展開する
     def convert_fraction_range(match: re.Match[str]) -> str:
@@ -6078,6 +6142,7 @@ def replace_punctuation(
     *,
     for_irodori: bool = False,
     for_analysis: bool = False,
+    keep_ascii_angle_brackets: bool = True,
     word_middle_dot_positions: set[int] | None = None,
 ) -> str:
     """
@@ -6093,6 +6158,7 @@ def replace_punctuation(
         text (str): 正規化するテキスト
         for_irodori (bool): Irodori-TTS 向けの正規化ルールを適用するかどうか
         for_analysis (bool): pyopenjtalk の形態素解析に渡す解析用テキストを作るかどうか
+        keep_ascii_angle_brackets (bool): Irodori 向けの原文照合で ASCII の山括弧を残すかどうか
         word_middle_dot_positions (set[int] | None): 原表記を残す語の間の中黒の文字位置
 
     Returns:
@@ -6100,6 +6166,14 @@ def replace_punctuation(
     """
 
     def _remove_unreadable_symbols(match: re.Match[str], source_text: str) -> str:
+        # 復元した山括弧を原文にも残し、型名と型引数を別々の語として照合する
+        if for_irodori is True and keep_ascii_angle_brackets is True:
+            angle_brackets = "".join(
+                character for character in match.group() if character in "<>"
+            )
+            if angle_brackets != "":
+                return angle_brackets
+
         # 読めない記号の削除で数字同士が直結すると、桁の違う数として読まれてしまう
         ## `10^^3` → `103` のような変化は元の区切りを失うため、ポーズ記号で数字を分離する
         if (
