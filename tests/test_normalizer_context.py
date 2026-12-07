@@ -223,6 +223,11 @@ def test_hyphen_before_quantity_with_unit_is_spoken_as_range(
         ("気温は-5-3℃", "気温はマイナス5から3度"),
         ("設定温度は-10--5℃", "設定温度はマイナス10からマイナス5度"),
         ("端子は5V-12V", "端子は5Vから12V"),
+        ("動作電圧は5-12V", "動作電圧は5から12V"),
+        ("24-105mm", "24から105ミリメートル"),
+        ("2-3km", "2から3キロメートル"),
+        ("通信量は3-5b", "通信量は3から5ビット"),
+        ("5℃–3℃", "5度から3度"),
         ("電話は03-1234-5678", "電話は03-1234-5678"),
         ("東京都千代田区1-2-3", "東京都千代田区1の2の3"),
         ("型番はRX-78-2", "型番はRX782"),
@@ -235,6 +240,74 @@ def test_hyphen_distinguishes_unit_ranges_from_other_number_notations(
     """範囲では符号を保持し、電話・住所・型番・規格番号はそれぞれの読みで渡す。"""
 
     assert normalize_text(text, for_irodori=for_irodori) == expected
+
+
+@pytest.mark.parametrize("for_irodori", [False, True])
+@pytest.mark.parametrize(
+    ("text", "original_range", "normalized_range"),
+    [
+        ("荷重は3-5kg/個です。", "3-5kg", "3から5キログラム"),
+        ("長さは3-5cm.", "3-5cm", "3から5センチメートル"),
+        ("速さは3-5m/s.", "3-5m/s", "3から5メートル毎秒"),
+    ],
+)
+def test_unit_range_before_slash_or_period(
+    text: str, original_range: str, normalized_range: str, for_irodori: bool
+) -> None:
+    """範囲の両端を発音し、単位直後の区切りを原文の数値区間から外す。"""
+
+    result = normalize_text(
+        text, for_irodori=for_irodori, return_details=True, return_analysis_text=True
+    )
+    assert normalized_range in result.analysis_text
+    (detail,) = result.details
+    assert text[detail.original_start : detail.original_end] == original_range
+    assert (
+        result.text[detail.normalized_start : detail.normalized_end] == normalized_range
+    )
+    # 単位当たりの表記と文末の句点は、範囲の直後に残る
+    suffix = text[detail.original_end :]
+    expected_suffix = (
+        suffix.replace(".", "。") if for_irodori else suffix.replace("。", ".")
+    )
+    assert result.text[detail.normalized_end :] == expected_suffix
+
+
+@pytest.mark.parametrize("for_irodori", [False, True])
+@pytest.mark.parametrize(
+    ("text", "normalized_text", "pronunciation"),
+    [
+        (
+            "5℃ - 3℃ = 2℃",
+            "5度マイナス3度イコール2度",
+            "ゴドマイナスサンドイコールニド",
+        ),
+        (
+            "5℃-3℃=2℃",
+            "5度マイナス3度イコール2度",
+            "ゴドマイナスサンドイコールニド",
+        ),
+        ("5℃ - 3℃", "5度マイナス3度", "ゴドマイナスサンド"),
+        (
+            "3a^2b - 2b^2",
+            "3エーの2乗ビーマイナス2ビーの2乗",
+            "サンエーノニジョービーマイナスニビーノニジョー",
+        ),
+        (
+            "３ａ＾２ｂ‐２ｂ＾２",
+            "3エーの2乗ビーマイナス2ビーの2乗",
+            "サンエーノニジョービーマイナスニビーノニジョー",
+        ),
+    ],
+)
+def test_subtraction_with_units_or_polynomial_variables(
+    text: str, normalized_text: str, pronunciation: str, for_irodori: bool
+) -> None:
+    """単位付きの減算と変数 b の冪乗を、数量の範囲と区別して読む。"""
+
+    result = normalize_text(text, for_irodori=for_irodori, return_analysis_text=True)
+    assert result.text == normalized_text
+    assert pyopenjtalk.g2p(result.analysis_text, kana=True) == pronunciation
 
 
 @pytest.mark.parametrize("for_irodori", [False, True])

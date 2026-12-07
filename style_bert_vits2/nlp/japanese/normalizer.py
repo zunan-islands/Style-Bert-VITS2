@@ -265,6 +265,11 @@ __SYMBOLIC_MINUS_PATTERN = re.compile(
     r"(?<![A-Za-zΑ-Ωα-ω])([A-Za-zΑ-Ωα-ω])\s*−\s*"
     r"([A-Za-zΑ-Ωα-ω])(?![A-Za-zΑ-Ωα-ω])"
 )
+# 冪乗を含む多項式の減算で、右辺の b を変数として読む
+__POLYNOMIAL_SUBTRACTION_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9.^])(?P<left>[0-9]*[A-Za-z](?:\^[0-9]+)?[A-Za-z]?)"
+    r"[ \t]*[-‐−][ \t]*(?P<right>[0-9]+b(?:\^[0-9]+)?)(?![A-Za-z0-9^])"
+)
 __NUMBER_MATH_PATTERN = re.compile(
     r"(\d+)\s*([+＋➕\-−－ー➖×✖⨯÷➗*＊])\s*(\d+)\s*=\s*(\d+)"
 )
@@ -1280,10 +1285,11 @@ __RANGE_UNIT = (
 )
 # 少なくとも片方に単位が付く数値どうしをハイフンでつないだ範囲・減算表記 (「10-20kg」「-5℃-10℃」「5kg - 2kg」など) を検出するパターン
 __UNIT_HYPHEN_RANGE_PATTERN = re.compile(
-    rf"(?<![A-Za-z0-9./+−‐–-])(?P<start_sign>[+−-]?)(?P<start>{__NUMERIC_QUANTITY}(?P<start_unit>[ \t\u3000]*{__RANGE_UNIT})?)"
-    rf"[ \t\u3000]*[-‐–][ \t\u3000]*"
+    rf"(?<![A-Za-z0-9.^/+−‐–-])(?P<start_sign>[+−-]?)(?P<start>{__NUMERIC_QUANTITY}(?P<start_unit>[ \t\u3000]*{__RANGE_UNIT})?)"
+    r"(?P<separator>[ \t\u3000]*[-‐–][ \t\u3000]*)"
     rf"(?P<end_sign>[+−-]?)(?P<end>{__NUMERIC_QUANTITY}(?(start_unit)(?:[ \t\u3000]*{__RANGE_UNIT})?|[ \t\u3000]*{__RANGE_UNIT}))"
-    r"(?![A-Za-z0-9./]|[-−‐–][0-9])"
+    # 単位当たりの「/個」と文末のピリオドを残し、数列や識別子を区切る記号は除外する
+    r"(?![A-Za-z0-9^]|\.[A-Za-z0-9]|/[0-9]|[-−‐–][0-9])"
 )
 # 単位を伴う分数 (「1/2kg」「3/4L」など) を詳細区間の候補として1まとまりで検出するパターン
 __FRACTION_WITH_UNIT_PATTERN = re.compile(
@@ -4014,15 +4020,42 @@ def __replace_symbols(
         ),
         text,
     )
-    # 数値の符号は両端の発音に残し、範囲のハイフンを「から」に替える
+
+    # 単位の b と曖昧な多項式の減算を先に読み、係数と変数を別々に発音する
+    def convert_polynomial_subtraction(match: re.Match[str]) -> str:
+        # 冪乗がある式を対象にし、通常のビット表記を単位変換へ渡す
+        if "^" not in match[0]:
+            return match[0]
+        expression = f"{match['left']}マイナス{match['right']}"
+        return re.sub(
+            r"([A-Za-z])(?:\^([0-9]+))?",
+            lambda variable: (
+                __ACRONYM_LETTER_YOMI_MAP[variable[1].upper()]
+                + (f"の{variable[2]}乗" if variable[2] is not None else "")
+            ),
+            expression,
+        )
+
+    text = __POLYNOMIAL_SUBTRACTION_PATTERN.sub(convert_polynomial_subtraction, text)
+
+    # 数値の符号は両端の発音に残し、ハイフンは範囲か減算かに応じて読む
     sign_readings = {"-": "マイナス", "−": "マイナス", "+": "プラス", "": ""}
-    text = __UNIT_HYPHEN_RANGE_PATTERN.sub(
-        lambda match: (
-            f"{sign_readings[match['start_sign']]}{match['start']}から"
+
+    def convert_unit_hyphen_range(match: re.Match[str]) -> str:
+        # 単位付きの値に続く孤立したハイフンや、等号につながるハイフンは減算として読む
+        separator = match["separator"]
+        symbol = separator.strip()
+        reading = "から"
+        if match["start_unit"] is not None and symbol in {"-", "‐"}:
+            following_text = match.string[match.end() :].lstrip(" \t\u3000")
+            if separator != symbol or following_text.startswith("="):
+                reading = "マイナス"
+        return (
+            f"{sign_readings[match['start_sign']]}{match['start']}{reading}"
             f"{sign_readings[match['end_sign']]}{match['end']}"
-        ),
-        text,
-    )
+        )
+
+    text = __UNIT_HYPHEN_RANGE_PATTERN.sub(convert_unit_hyphen_range, text)
 
     # 範囲全体の前後にある計量・割合・単位の手掛かりから、両端を分数として読むか判定して展開する
     def convert_fraction_range(match: re.Match[str]) -> str:
