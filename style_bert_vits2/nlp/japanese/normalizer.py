@@ -1,6 +1,7 @@
 import re
 import sys
 import unicodedata
+from collections.abc import Iterator
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Literal, TypeAlias, overload
@@ -181,10 +182,11 @@ __WEEKDAY_PATTERN = re.compile(
     r"\s*[（(]([月火水木金土日])[)）]"  # 全角/半角括弧で囲まれた曜日漢字
 )
 # ポートやパス無しのクエリ・フラグメントも含め、URL 全体を1区間にする
+## URL の末尾に続くピリオドは文末記号として残す
 __URL_PATTERN = re.compile(
     r"(?<![a-zA-Z0-9])(?:(?i:https?://)(?P<authority>[-a-zA-Z0-9.]+(?::[0-9]{1,5}(?![0-9]))?)"
     r"|(?i:www\.)(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,})"
-    r"(?:[/?#][-a-zA-Z0-9._~:/?#\[\]@!$&\'()*+,;=%]*)?"
+    r"(?:[/?#][-a-zA-Z0-9._~:/?#\[\]@!$&\'()*+,;=%]*)?(?<!\.)"
 )
 # メールアドレスを検出するパターン
 __EMAIL_PATTERN = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
@@ -267,11 +269,14 @@ __SYMBOLIC_MINUS_PATTERN = re.compile(
 )
 # 英字の冪乗を含む多項式の加減算で、係数付きの英字1文字を単位ではなく変数として読む
 ## 項は、係数とキャレットまたは上付き数字の冪乗を伴ってよい英字1〜3文字の積 (「3a^2b」「4ac」「x²」) か、数字だけの定数項
-__POLYNOMIAL_TERM = r"(?:[0-9]*(?:[A-Za-z](?:\^[0-9]+|[⁰¹²³⁴⁵⁶⁷⁸⁹]+)?){1,3}|[0-9]+)"
+__POLYNOMIAL_VARIABLE = r"([A-Za-z])(?:\^([0-9]+)|([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+))?"
+# 係数の直後も調べ、冪乗のない2文字以上の関数名を除外する
+__POLYNOMIAL_TERM = rf"(?:[0-9]*(?:{__POLYNOMIAL_VARIABLE}){{1,3}}|[0-9]+)"
 # 2項以上の加減算からなる多項式 (「x^2+2x+1」「3a^2b-4ac」など) を検出するパターン
 __POLYNOMIAL_EXPRESSION_PATTERN = re.compile(
-    rf"(?<![A-Za-z0-9.^]){__POLYNOMIAL_TERM}"
-    rf"(?:[ \t]*[-‐−+][ \t]*{__POLYNOMIAL_TERM})+(?![A-Za-z0-9^])"
+    rf"(?<![A-Za-z0-9.^_]){__POLYNOMIAL_TERM}"
+    # 関数名や添字付き識別子の途中で項を切らず、後段の読み分けに渡す
+    rf"(?:[ \t]*[-‐−+][ \t]*{__POLYNOMIAL_TERM})+(?![A-Za-z0-9^_（(⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹])"
 )
 __NUMBER_MATH_PATTERN = re.compile(
     r"(\d+)\s*([+＋➕\-−－ー➖×✖⨯÷➗*＊])\s*(\d+)\s*=\s*(\d+)"
@@ -611,13 +616,13 @@ __CLI_OPTION_SUFFIX = re.compile(
 # 入力する認証番号は桁読みとし、「0000ではなく、777777」の訂正後の番号にも適用する
 __AUTHENTICATION_CODE_TEMPLATE = (
     r"(?P<label>(?:認証コード|確認コード|ワンタイムパスワード|暗証番号)[ \u3000]*"
-    r"(?:は|が|に|[:：、,])?[ \u3000]*[「『\[]?)"
+    r"(?:は|が|に|[:：、,])?[ \u3000]*[「『\[{quotes}]?)"
     r"(?P<first>{digits})(?:(?P<contrast>ではなく[、, \u3000]*)(?P<second>{digits}))?"
-    r"(?=$|[ \u3000、。,.!?！？）」』\]]|です|でした|である|を|が|と|に入力|になります)"
+    r"(?=$|[ \u3000、。,.!?！？）」』\]{quotes}]|です|でした|である|を|が|と|に入力|になります)"
 )
 # 正規化前の本文から4〜8桁の認証コード・暗証番号を検出するパターン
 __AUTHENTICATION_CODE_PATTERN = re.compile(
-    __AUTHENTICATION_CODE_TEMPLATE.format(digits=r"[0-9]{4,8}")
+    __AUTHENTICATION_CODE_TEMPLATE.format(digits=r"[0-9]{4,8}", quotes="")
 )
 # 数字1桁をカタカナで桁読みする際の固定読み表 (IPv4・カード番号・認証コード・カラーコードで共用)
 __DIGIT_KANA_READINGS = (
@@ -639,7 +644,9 @@ __DIGIT_KANA_TRANSLATE_TABLE = str.maketrans(
 # 正規化済み本文から、桁読みカタカナへ展開された認証コードの範囲を再検出するパターン
 __AUTHENTICATION_CODE_READING_PATTERN = re.compile(
     __AUTHENTICATION_CODE_TEMPLATE.format(
-        digits="(?:" + "|".join(__DIGIT_KANA_READINGS) + "){4,8}"
+        digits="(?:" + "|".join(__DIGIT_KANA_READINGS) + "){4,8}",
+        # SBV2 の句読点変換で鉤括弧から変わるアポストロフィも読みの境界にする
+        quotes="'",
     )
 )
 # 負の数の符号 (「値は-0.5」「前年比-3.2%」「－１」) を検出する
@@ -1494,11 +1501,13 @@ __OPEN_ENDED_RANGE_SUFFIX_PATTERN = re.compile(
 )
 # 金額が「で」「の」「です」に続く場合も、プランや購入額の下限を「から」で読む
 __OPEN_ENDED_PRICE_RANGE_PATTERN = re.compile(
-    r"((?<![A-Za-z0-9])(?:[0-9零〇一二三四五六七八九十百千万億兆京]+"
+    # 変換前の前置通貨記号と変換後の通貨名を照合し、詳細区間に波ダッシュまで含める
+    rf"((?<![A-Za-z0-9])(?:{__CURRENCY_PREFIX}{__NUMERIC_QUANTITY}|"
+    r"(?:[0-9零〇一二三四五六七八九十百千万億兆京]+"
     r"(?:[,、][0-9]{3})*(?:[.点][0-9零〇一二三四五六七八九]+)?[十百千万億兆京]*)"
     r"\s*(?:"
     + "|".join(re.escape(unit) for unit in __CURRENCY_MAP.values())
-    + r"))\s*[〜~～](?=で|の)"
+    + r")))\s*[〜~～](?=で|の)"
 )
 # 終点が省略された数量の範囲は、文末・句読点・閉じ括弧・閉じ引用符・空白の前だけ「から」と読む
 ## 単位は既知の表記に限定し、「7か年戦略〜」など数量以外に続く波ダッシュは長音として残す
@@ -1970,6 +1979,7 @@ __IRODORI_PUNCTUATION_CLEANUP_PATTERN = re.compile(
             + [
                 "。",
                 "、",
+                "・",  # 辞書の照合に必要と判定した中黒を、記号の置換後も保持する
                 "！",
                 "？",
                 "…",
@@ -1990,14 +2000,6 @@ __IRODORI_PUNCTUATION_CLEANUP_PATTERN = re.compile(
             ]
         )
     )
-    + __PUNCTUATION_CLEANUP_PATTERN_SUFFIX
-)
-# Irodori-TTS 向けの解析用テキストで残す文字種を表すパターン (数の間の「・」も残す)
-__IRODORI_ANALYSIS_PUNCTUATION_CLEANUP_PATTERN = re.compile(
-    __IRODORI_PUNCTUATION_CLEANUP_PATTERN.pattern.removesuffix(
-        __PUNCTUATION_CLEANUP_PATTERN_SUFFIX
-    )
-    + r"・"
     + __PUNCTUATION_CLEANUP_PATTERN_SUFFIX
 )
 
@@ -2046,21 +2048,23 @@ def __normalize_kanji_and_separators(text: str, *, is_acceptance_list: bool) -> 
         str: 正規化されたテキスト
     """
 
-    # 行頭の白丸の後に空白や漢数字で始まる語が続くときは、箇条書きの記号として落とす
+    # 行頭の白丸に漢数字で始まる語が密着する箇条書きを検出する
     ## 番号や数量を表すゼロ、伏せ字、正誤のマルとして使う白丸は後段に渡す
-    # 対になるバツの行がある一覧では、空白付きの白丸を可否の判定として読む
+    compact_bullet_pattern = (
+        r"(?m)^([ \t\u3000]*)[○◯](?=[一二三四五六七八九][一-龯])"
+        r"(?![一二三四五六七八九][一二三四五六七八九十百千万億兆])"
+    )
+    # 可否一覧の白丸は、後ろの空白の有無にかかわらず判定として読む
     if is_acceptance_list is False:
         text = re.sub(
             r"(?m)^[ \t\u3000]*[○◯][ \t\u3000]+(?=[ぁ-んァ-ヿ一-龯])",
             "",
             text,
         )
-    text = re.sub(
-        r"(?m)^[ \t\u3000]*[○◯](?=[一二三四五六七八九][一-龯])"
-        r"(?![一二三四五六七八九][一二三四五六七八九十百千万億兆])",
-        "",
-        text,
-    )
+        text = re.sub(compact_bullet_pattern, "", text)
+    else:
+        # 「○一般」の白丸は、後続の漢数字とつながって桁読みになる前に「マル」と読む
+        text = re.sub(compact_bullet_pattern, r"\1マル", text)
 
     # 1. ゼロの表記揺れ文字を〇（U+3007 IDEOGRAPHIC NUMBER ZERO）に正規化する
     # ○ (U+25CB), ◯ (U+25EF), ⭕ (U+2B55), ⚪ (U+26AA) 等の丸系 Unicode 文字が
@@ -2640,12 +2644,13 @@ def normalize_text(
             match.start(1)
             for match in __ANALYSIS_NUMBER_MIDDLE_DOT_PATTERN.finditer(res)
         }
-        word_positions = {
+        word_positions = [
             match.start()
             for match in re.finditer(
                 r"(?<=[ぁ-んァ-ヴー一-龯])・(?=[ぁ-んァ-ヴー一-龯])", res
             )
-        } - number_positions
+            if match.start() not in number_positions
+        ]
         if len(word_positions) > 0:
             # 中黒または読点を含む文を形態素解析し、辞書が選んだ各語の文字範囲と読みを返す
             def dictionary_words(candidate: str) -> list[tuple[tuple[int, int], str]]:
@@ -2656,31 +2661,43 @@ def normalize_text(
                     and morph["features"][1] not in {"記号", "その他"}
                 ]
 
-            dotted_words = dictionary_words(res)
-            dotted_spans = [span for span, _ in dotted_words]
-            for position in sorted(word_positions):
-                if any(start < position < end - 1 for (start, end), _ in dotted_words):
-                    word_middle_dot_positions.add(position)
+            # 中黒を含む文だけを切り出し、置換前後の解析を文内の座標で比較する
+            positions = iter(word_positions)
+            position = next(positions, len(res))
+            for sentence in re.finditer(r"[^。！？!?\n\r]+[。！？!?\n\r]?", res):
+                if position >= sentence.end():
                     continue
-                comma_text = res[:position] + "、" + res[position + 1 :]
-                comma_words = dictionary_words(comma_text)
-                comma_spans = [span for span, _ in comma_words]
-                comma_starts = {start for start, _ in comma_spans}
-                comma_ends = {end for _, end in comma_spans}
-                # 外側の境界が同じで「日時」などの内部だけが分かれる場合は、中黒で辞書語を保つ
-                ## 外側の境界まで変わるときは別の複合語を選んでいるため、単語の分割とは区別する
-                splits_word = any(
-                    (start == position + 1 or end == position)
-                    and start in comma_starts
-                    and end in comma_ends
-                    and (start, end) not in comma_spans
-                    for (start, end), _ in dotted_words
-                )
-                changes_reading = (
-                    dotted_spans == comma_spans and dotted_words != comma_words
-                )
-                if splits_word is True or changes_reading is True:
-                    word_middle_dot_positions.add(position)
+                sentence_text = sentence.group()
+                dotted_words = dictionary_words(sentence_text)
+                dotted_spans = [span for span, _ in dotted_words]
+                while position < sentence.end():
+                    offset = position - sentence.start()
+                    if any(start < offset < end - 1 for start, end in dotted_spans):
+                        word_middle_dot_positions.add(position)
+                    else:
+                        # 比較対象の中黒1個だけを読点に置き換える
+                        comma_text = (
+                            sentence_text[:offset] + "、" + sentence_text[offset + 1 :]
+                        )
+                        comma_words = dictionary_words(comma_text)
+                        comma_spans = [span for span, _ in comma_words]
+                        comma_starts = {start for start, _ in comma_spans}
+                        comma_ends = {end for _, end in comma_spans}
+                        # 外側の境界が同じで「日時」などの内部だけが分かれる場合は、中黒で辞書語を保つ
+                        ## 外側の境界まで変わるときは別の複合語を選んでいるため、単語の分割とは区別する
+                        splits_word = any(
+                            (start == offset + 1 or end == offset)
+                            and start in comma_starts
+                            and end in comma_ends
+                            and (start, end) not in comma_spans
+                            for start, end in dotted_spans
+                        )
+                        changes_reading = (
+                            dotted_spans == comma_spans and dotted_words != comma_words
+                        )
+                        if splits_word is True or changes_reading is True:
+                            word_middle_dot_positions.add(position)
+                    position = next(positions, len(res))
 
     def finalize(punctuated_text: str) -> str:
         # 結合文字の濁点・半濁点を削除
@@ -2966,6 +2983,12 @@ def __collect_normalization_details(
         (match.start(), match.end(), "number", 22)
         for match in __CHEMICAL_FORMULA_CANDIDATE_PATTERN.finditer(search_text)
         if __parse_chemical_formula(match) is not None
+    )
+
+    # 多項式は個々の冪乗より先に式全体を記録し、演算子と係数も元の表記へ戻す
+    candidates.extend(
+        (match.start(), match.end(), "number", 25)
+        for match in __find_polynomial_expressions(search_text)
     )
 
     # 「Ⅱ‐四十二」「Ⅱ‐1.1」「Ⅱ‐1〜3」「Ⅱ‐1/128」は後続の数値まで含めて再変換し、区切りの「の」も区間情報へ記録
@@ -3331,6 +3354,51 @@ def __find_laughing_w_spans(text: str) -> list[tuple[int, int]]:
             spans.append((start, end))
 
     return spans
+
+
+def __find_polynomial_expressions(text: str) -> Iterator[re.Match[str]]:
+    """
+    本文の置換と詳細区間の記録で使う多項式を検出する。
+
+    Args:
+        text (str): 英数字を半角化したテキスト
+
+    Yields:
+        re.Match[str]: 英字の冪乗を含む加減算の区間
+    """
+
+    # 数量・単位と指数表記の区間を、式の出現順に走査する
+    units = __UNIT_PATTERN.finditer(text)
+    exponents = __EXPONENT_PATTERN.finditer(text)
+    unit: re.Match[str] | None = None
+    exponent: re.Match[str] | None = None
+    for match in __POLYNOMIAL_EXPRESSION_PATTERN.finditer(text):
+        # 面積・体積などの単位と区別できる冪乗を含む式を対象にする
+        if not any(
+            re.search(r"[A-Za-z](?:\^|[⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹])", term) is not None
+            and __UNIT_PATTERN.fullmatch(term) is None
+            for term in re.split(r"[ \t]*[-‐−+][ \t]*", match.group())
+        ):
+            continue
+
+        # 単位と同じ字を使う変数項は読めるようにし、数量や複合単位を途中で切る候補は後段に渡す
+        start, end = match.span()
+        if unit is None or unit.end() <= start:
+            unit = next((unit for unit in units if unit.end() > start), None)
+        if unit is not None and unit.start() < start < unit.end():
+            continue
+        while unit is not None and unit.end() <= end:
+            unit = next(units, None)
+        if unit is not None and unit.start() < end < unit.end():
+            continue
+
+        # 指数の符号を加減算記号として消費せず、数値全体を指数表記の変換に渡す
+        if exponent is None or exponent.end() <= start:
+            exponent = next(
+                (exponent for exponent in exponents if exponent.end() > start), None
+            )
+        if exponent is None or exponent.start() >= end:
+            yield match
 
 
 def __replace_symbols(
@@ -4024,16 +4092,11 @@ def __replace_symbols(
         text,
     )
 
-    # 単位と同じ字の変数を含む多項式の加減算を先に読み、係数と変数を別々に発音する
-    def convert_polynomial_expression(match: re.Match[str]) -> str:
-        # 面積・体積の数量 (「3m^2」「2cm³」) 以外に英字の冪乗を含む項がある式だけを変数の式として読む
-        ## 「2b-3b」のような単位表記の範囲や、「3m^2 - 2m^2」のような単位付きの減算は後段へ渡す
-        if not any(
-            re.search(r"[A-Za-z](?:\^|[⁰¹²³⁴⁵⁶⁷⁸⁹])", term) is not None
-            and re.fullmatch(r"[0-9]+[kcm]?m(?:\^[23]|[²³])", term) is None
-            for term in re.split(r"[ \t]*[-‐−+][ \t]*", match[0])
-        ):
-            return match[0]
+    # 単位と同じ字の変数を含む多項式を先に読み、係数と変数を別々に発音する
+    polynomial_parts: list[str] = []
+    previous_end = 0
+    for match in __find_polynomial_expressions(text):
+        polynomial_parts.append(text[previous_end : match.start()])
         # 加減算の記号を読みへ置き換える
         expression = re.sub(
             r"[ \t]*([-‐−+])[ \t]*",
@@ -4041,21 +4104,30 @@ def __replace_symbols(
             match[0],
         )
         # 英字を冪乗とあわせて英字読みにする
-        return re.sub(
-            r"([A-Za-z])(?:\^([0-9]+)|([⁰¹²³⁴⁵⁶⁷⁸⁹]+))?",
-            lambda variable: (
-                __ACRONYM_LETTER_YOMI_MAP[variable[1].upper()]
-                + (f"の{variable[2]}乗" if variable[2] is not None else "")
-                + (
-                    f"の{variable[3].translate(__SUPERSCRIPT_DIGIT_TABLE)}乗"
-                    if variable[3] is not None
-                    else ""
-                )
+        polynomial_parts.append(
+            re.sub(
+                __POLYNOMIAL_VARIABLE,
+                lambda variable: (
+                    __ACRONYM_LETTER_YOMI_MAP[variable[1].upper()]
+                    + (f"の{variable[2]}乗" if variable[2] is not None else "")
+                    + (
+                        "の"
+                        + variable[3]
+                        .translate(__SUPERSCRIPT_DIGIT_TABLE)
+                        .replace("-", "マイナス")
+                        .replace("+", "プラス")
+                        + "乗"
+                        if variable[3] is not None
+                        else ""
+                    )
+                ),
+                expression,
             ),
-            expression,
         )
-
-    text = __POLYNOMIAL_EXPRESSION_PATTERN.sub(convert_polynomial_expression, text)
+        previous_end = match.end()
+    if polynomial_parts:
+        polynomial_parts.append(text[previous_end:])
+        text = "".join(polynomial_parts)
 
     # 数値の符号は両端の発音に残し、ハイフンは範囲か減算かに応じて読む
     sign_readings = {"-": "マイナス", "−": "マイナス", "+": "プラス", "": ""}
@@ -4214,7 +4286,9 @@ def __replace_symbols(
     # 時刻・経過時間・アスペクト比の処理
     # 時刻は 00:00:00 から 27:59:59 までの範囲であれば、分を除き漢数字に変換して「十四時5分三十秒」「二十四時」のように読み上げる
     # 経過時間の見出しがあれば2項を「分・秒」で読み、それ以外や比率の見出しがあれば「十六タイ九」のように読む (「対」にすると「つい」と読んでしまう場合がある)
-    def convert_time_or_aspect(match: re.Match[str]) -> str:
+    def convert_time_or_aspect(
+        match: re.Match[str], *, range_start: int | None = None
+    ) -> str:
         hours = int(match.group(1))
         minutes = int(match.group(2))
         seconds_text = match.group(3)
@@ -4222,14 +4296,16 @@ def __replace_symbols(
         seconds = int(seconds_text) if seconds_text is not None else None
 
         # 得点や比の明示を優先し、2項の経過時間では左を分、右を秒として読む
+        context_end = match.start() if range_start is None else range_start
         is_ratio = (
-            __COLON_RATIO_CONTEXT.search(match.string, 0, match.start()) is not None
+            range_start is None
+            and __COLON_RATIO_CONTEXT.search(match.string, 0, context_end) is not None
         )
         if (
             is_ratio is False
             and seconds is None
             and minutes <= 59
-            and __ELAPSED_CONTEXT.search(match.string, 0, match.start()) is not None
+            and __ELAPSED_CONTEXT.search(match.string, 0, context_end) is not None
         ):
             return f"{hours}分{format_timestamp_seconds(minutes, None)}"
         is_time = (
@@ -4283,11 +4359,13 @@ def __replace_symbols(
 
     text = __DECIMAL_RATIO_PATTERN.sub(convert_decimal_ratio, text)
 
-    # 時・分が両端にあるハイフンは時刻の範囲として読む
+    # ハイフンでつないだ範囲の両端は、範囲の前にある見出しに従って読む
     text = __CLOCK_TIME_RANGE_PATTERN.sub(
         lambda match: "から".join(
-            convert_time_or_aspect(endpoint)
-            for endpoint in __ASPECT_PATTERN.finditer(match.group())
+            convert_time_or_aspect(endpoint, range_start=match.start())
+            for endpoint in __ASPECT_PATTERN.finditer(
+                match.string, match.start(), match.end()
+            )
         ),
         text,
     )
@@ -4431,16 +4509,6 @@ def __replace_symbols(
     # 見出しの前後の「＋＋」や記号に挟まれた「＋」は装飾なので、「プラス」と読まずに除く
     text = __DECORATIVE_PLUS_PATTERN.sub("", text)
 
-    # 公共の短縮ダイヤルは「シャープ」と桁読みの番号で書き、コアに「シャープ、ナナイチイチキュー」と読ませる
-    ## 区切りの「'」は Irodori-TTS 向けの経路で1文に2つあると鉤括弧の組に変わるので、読点で区切る
-    text = __SHORT_DIAL_NUMBER_PATTERN.sub(
-        lambda m: (
-            "シャープ、"
-            + m.group("digits").translate(__SHORT_DIAL_DIGIT_TRANSLATE_TABLE)
-        ),
-        text,
-    )
-
     # 色として指定された16進6桁 (単独行またはカラーコード見出し付き) は値を位取りにせず、先頭の # と各桁を1桁ずつ読む
     def convert_color_code(match: re.Match[str]) -> str:
         digits = match.group()[1:]
@@ -4456,7 +4524,18 @@ def __replace_symbols(
             for digit in digits.upper()
         )
 
+    # 色の見出しが付いた6桁は、先頭が短縮ダイヤルと一致しても全桁をカラーコードとして読む
     text = __COLOR_CODE_PATTERN.sub(convert_color_code, text)
+
+    # 公共の短縮ダイヤルは「シャープ」と桁読みの番号で書き、コアに「シャープ、ナナイチイチキュー」と読ませる
+    ## 区切りの「'」は Irodori-TTS 向けの経路で1文に2つあると鉤括弧の組に変わるので、読点で区切る
+    text = __SHORT_DIAL_NUMBER_PATTERN.sub(
+        lambda m: (
+            "シャープ、"
+            + m.group("digits").translate(__SHORT_DIAL_DIGIT_TRANSLATE_TABLE)
+        ),
+        text,
+    )
 
     # 数字の前の「#」は番号なので「ナンバー」と読み、ハッシュタグや顔文字の「#」は読まずに除く
     ## 英字の後の「C#」「F#」は、後段の記号辞書で「シャープ」と読む
@@ -6274,12 +6353,7 @@ def replace_punctuation(
         # 引用符変換を終えてから内部ポーズ仮文字を "'" へ戻す
         replaced_text = replaced_text.replace(__INTERNAL_PAUSE_PLACEHOLDER, "'")
         return (
-            (
-                __IRODORI_ANALYSIS_PUNCTUATION_CLEANUP_PATTERN
-                if for_analysis is True
-                else __IRODORI_PUNCTUATION_CLEANUP_PATTERN
-            )
-            .sub(
+            __IRODORI_PUNCTUATION_CLEANUP_PATTERN.sub(
                 lambda match: _remove_unreadable_symbols(match, replaced_text),
                 replaced_text,
             )

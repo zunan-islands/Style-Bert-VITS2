@@ -1,5 +1,7 @@
 """数や英数字の表記を、前後の文脈と境界に沿って読むための回帰テスト。"""
 
+from unittest.mock import patch
+
 import pyopenjtalk
 import pytest
 
@@ -56,6 +58,10 @@ from style_bert_vits2.nlp.japanese.normalizer import normalize_text
         ("葉ネギの「九条ネギ」", "クジョーネギ"),
         ("九十九（同十一）年", "キュージューキュードージューイチネン"),
         ("使用可否\n○ 鉛筆\n× ボールペン", "マルエンピツバツボールペン"),
+        (
+            "使用可否\n○一般のお客様\n× ボールペン",
+            "マルイッパンノオキャクサマバツボールペン",
+        ),
         ("M1年次に履修する", "エムイチネンジニリシュー"),
         ("M2年次", "エムニネンジ"),
         ("IgG抗体", "アイジージーコータイ"),
@@ -147,6 +153,31 @@ def test_normalizer_keeps_dictionary_boundaries_for_analysis(
     result = normalize_text(text, return_analysis_text=True)
     assert result.text == speech_text
     assert result.analysis_text == analysis_text
+
+
+def test_irodori_keeps_only_dictionary_middle_dots() -> None:
+    """辞書の読みを保つ中黒だけを、Irodori-TTS へ渡す本文に残す。"""
+
+    text = "小豆・水と遺伝・加齢。犬・猫！"
+    result = normalize_text(text, for_irodori=True, return_analysis_text=True)
+    assert result.text == result.analysis_text == "小豆・水と遺伝、加齢。犬、猫！"
+
+
+def test_middle_dot_comparison_passes_one_sentence_to_mecab() -> None:
+    """文が増えても、中黒1個の比較で MeCab に渡すテキストは一文分に収まる。"""
+
+    sentence = "犬・猫。"
+    sentence_count = 48
+    with patch.object(
+        pyopenjtalk, "run_mecab_detailed", wraps=pyopenjtalk.run_mecab_detailed
+    ) as run_mecab_detailed:
+        normalized = normalize_text(sentence * sentence_count, for_irodori=True)
+
+    assert normalized == "犬、猫。" * sentence_count
+    analyzed_texts = [call.args[0] for call in run_mecab_detailed.call_args_list]
+    assert "犬、猫。" in analyzed_texts
+    assert max(map(len, analyzed_texts)) <= len(sentence)
+    assert sum(map(len, analyzed_texts)) <= 2 * len(sentence) * sentence_count
 
 
 @pytest.mark.parametrize("for_irodori", [False, True])
@@ -340,6 +371,16 @@ def test_unit_range_before_slash_or_period(
             "2立方センチメートルマイナス1立方センチメートル",
             "ニリッポーセンチメートルマイナスイチリッポーセンチメートル",
         ),
+        (
+            "5 m² - 2 m²",
+            "5平方メートルマイナス2平方メートル",
+            "ゴヘーホーメートルマイナスニヘーホーメートル",
+        ),
+        (
+            "3m/s² - 2m/s²",
+            "3メートル毎秒毎秒マイナス2メートル毎秒毎秒",
+            "サンメートルマイビョーマイビョーマイナスニメートルマイビョーマイビョー",
+        ),
         ("5b - 3b", "5ビットマイナス3ビット", "ゴビットマイナスサンビット"),
     ],
 )
@@ -351,6 +392,33 @@ def test_subtraction_with_units_or_polynomial_variables(
     result = normalize_text(text, for_irodori=for_irodori, return_analysis_text=True)
     assert result.text == normalized_text
     assert pyopenjtalk.g2p(result.analysis_text, kana=True) == pronunciation
+
+
+@pytest.mark.parametrize("for_irodori", [False, True])
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("x^2+2e-3", "エックスの2乗プラス零点零零二"),
+        ("x^2+2e+3", "エックスの2乗プラス二千"),
+        ("x² + x⁻¹", "エックスの2乗プラスエックスのマイナス1乗"),
+        ("x² + x⁺¹", "エックスの2乗プラスエックスのプラス1乗"),
+        ("x² + log(x)", "エックスの2乗プラスログ（x）"),
+        ("x² + log（x）", "エックスの2乗プラスログ（x）"),
+        ("x² - x_i", "エックスの2乗-xアンダーバーi"),
+    ],
+)
+def test_polynomial_respects_exponent_and_identifier_boundaries(
+    text: str, expected: str, for_irodori: bool
+) -> None:
+    """上付き指数は符号も読み、科学表記や識別子は対応する変換へ渡す。"""
+
+    result = normalize_text(text, for_irodori=for_irodori, return_analysis_text=True)
+    assert result.analysis_text == expected
+    assert result.text == (
+        expected
+        if for_irodori is True
+        else expected.replace("（", "'").replace("）", "'")
+    )
 
 
 @pytest.mark.parametrize("for_irodori", [False, True])
@@ -454,6 +522,8 @@ def test_normalizer_distinguishes_ellipsis_from_version_separator() -> None:
         ("スコアは12:11", "スコアは十二タイ十一"),
         ("試合結果3-1", "試合結果三タイ一"),
         ("所要時間は12:11", "所要時間は12分十一秒"),
+        ("所要時間は12:11-12:15", "所要時間は12分十一秒から12分十五秒"),
+        ("12:11-12:15", "十二時11分から十二時15分"),
         ("16:9", "十六タイ九"),
         ("12:11", "十二時11分"),
         ("東京都千代田区1-2-3", "東京都千代田区1の2の3"),
@@ -519,6 +589,8 @@ def test_normalizer_distinguishes_ellipsis_from_version_separator() -> None:
         ),
         ("#123456", "シャープイチニーサンヨンゴーロク"),
         ("色コードは#09a2BB", "色コードはシャープゼロキューエーニービービー"),
+        ("色コードは#7119AB", "色コードはシャープナナイチイチキューエービー"),
+        ("#7119", "シャープ,七一一九"),
         ("#ハッシュタグと#03", "ハッシュタグとナンバー03"),
         ("今日は☀️で明日は☔️です", "今日は晴れで明日は雨です"),
         ("コーヒー123円とチケット123枚", "コーヒー123円とチケット123枚"),
@@ -734,6 +806,43 @@ def test_normalizer_preserves_spoken_signs_groups_and_units(
     assert source_fragment in [
         detail.original_text for detail in result.details + result.transliterations
     ]
+
+
+@pytest.mark.parametrize("for_irodori", [False, True])
+@pytest.mark.parametrize(
+    ("prefix", "original", "normalized", "suffix"),
+    [
+        ("", "x² - 2x - 1", "エックスの2乗マイナス2エックスマイナス1", ""),
+        ("答えは", "x² - 2x - 1", "エックスの2乗マイナス2エックスマイナス1", "です"),
+        ("", "¥500〜", "500円から", "で買う"),
+        ("", "500円〜", "500円から", "で買う"),
+    ],
+)
+def test_normalizer_restores_complete_polynomial_and_price_range(
+    prefix: str, original: str, normalized: str, suffix: str, for_irodori: bool
+) -> None:
+    """変換した式や金額の下限を1区間として記録し、元の表記を復元する。"""
+
+    text = prefix + original + suffix
+    result = normalize_text(text, for_irodori=for_irodori, return_details=True)
+    assert result.text == prefix + normalized + suffix
+    (detail,) = result.details
+    assert (
+        text[detail.original_start : detail.original_end]
+        == detail.original_text
+        == original
+    )
+    assert (
+        result.text[detail.normalized_start : detail.normalized_end]
+        == detail.normalized_text
+        == normalized
+    )
+    assert (
+        result.text[: detail.normalized_start]
+        + detail.original_text
+        + result.text[detail.normalized_end :]
+        == text
+    )
 
 
 @pytest.mark.parametrize("for_irodori", [False, True])

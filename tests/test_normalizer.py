@@ -15,6 +15,7 @@ from style_bert_vits2.nlp.japanese.normalizer import (
     __CORE_DICTIONARY_ALPHANUMERIC_WORD_PATTERN,  # pyright: ignore[reportPrivateUsage]
     __IRODORI_SYMBOL_REPLACE_MAP,  # pyright: ignore[reportPrivateUsage]
     NormalizationResult,
+    find_authentication_code_reading_spans,
     normalize_text,
 )
 
@@ -1778,6 +1779,26 @@ def test_normalize_ipv4_url_reads_port_and_keeps_numeric_path() -> None:
     )
 
 
+@pytest.mark.parametrize("for_irodori", [False, True])
+def test_normalized_authentication_code_reading_spans_accept_quotes(
+    for_irodori: bool,
+) -> None:
+    """句読点を置き換えた本文から、引用符内の認証コードの読みだけを特定する。"""
+
+    label = "認証コードは"
+    digits = "ナナ" * 6
+    opening, closing = ("「", "」") if for_irodori is True else ("'", "'")
+    normalized = normalize_text(label + "「777777」", for_irodori=for_irodori)
+    assert normalized == label + opening + digits + closing
+    ((start, end),) = find_authentication_code_reading_spans(normalized)
+    assert start == len(label + opening)
+    assert normalized[start:end] == digits
+    # 桁読みを検出する引用符の追加は、入力数字を変換する境界に影響しない
+    assert normalize_text(label + "'777777'", for_irodori=for_irodori) == (
+        label + opening + "777777" + closing
+    )
+
+
 @pytest.mark.parametrize(
     ("text", "expected", "expected_irodori"),
     [
@@ -1898,6 +1919,25 @@ def test_normalize_text_url_email():
     url_with_percent_then_digit = normalize_text("https://example.com/foo#bar?x=1%202")
     assert "パーセント202" in url_with_percent_then_digit
     assert "ニーマルニ" not in url_with_percent_then_digit
+
+
+@pytest.mark.parametrize("for_irodori", [False, True])
+@pytest.mark.parametrize(
+    ("url", "inner_dots"),
+    [("https://example.com", 1), ("https://example.com/foo.bar", 2)],
+)
+def test_url_leaves_sentence_period_outside_reading(
+    url: str, inner_dots: int, for_irodori: bool
+) -> None:
+    """ホストとパスのピリオドを読み、直後の文末ピリオドを URL の区間外に残す。"""
+
+    result = normalize_text(url + ".", for_irodori=for_irodori, return_details=True)
+    period = "。" if for_irodori is True else "."
+    (detail,) = result.details
+    assert detail.original_text == url
+    assert detail.category == "url"
+    assert detail.normalized_text.count("ドット") == inner_dots
+    assert result.text == detail.normalized_text + period
 
 
 def test_normalize_text_divider_blocks():
