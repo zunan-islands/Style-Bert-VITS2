@@ -265,10 +265,13 @@ __SYMBOLIC_MINUS_PATTERN = re.compile(
     r"(?<![A-Za-zΑ-Ωα-ω])([A-Za-zΑ-Ωα-ω])\s*−\s*"
     r"([A-Za-zΑ-Ωα-ω])(?![A-Za-zΑ-Ωα-ω])"
 )
-# 冪乗を含む多項式の減算で、右辺の b を変数として読む
-__POLYNOMIAL_SUBTRACTION_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9.^])(?P<left>[0-9]*[A-Za-z](?:\^[0-9]+)?[A-Za-z]?)"
-    r"[ \t]*[-‐−][ \t]*(?P<right>[0-9]+b(?:\^[0-9]+)?)(?![A-Za-z0-9^])"
+# 英字の冪乗を含む多項式の加減算で、係数付きの英字1文字を単位ではなく変数として読む
+## 項は、係数とキャレットまたは上付き数字の冪乗を伴ってよい英字1〜3文字の積 (「3a^2b」「4ac」「x²」) か、数字だけの定数項
+__POLYNOMIAL_TERM = r"(?:[0-9]*(?:[A-Za-z](?:\^[0-9]+|[⁰¹²³⁴⁵⁶⁷⁸⁹]+)?){1,3}|[0-9]+)"
+# 2項以上の加減算からなる多項式 (「x^2+2x+1」「3a^2b-4ac」など) を検出するパターン
+__POLYNOMIAL_EXPRESSION_PATTERN = re.compile(
+    rf"(?<![A-Za-z0-9.^]){__POLYNOMIAL_TERM}"
+    rf"(?:[ \t]*[-‐−+][ \t]*{__POLYNOMIAL_TERM})+(?![A-Za-z0-9^])"
 )
 __NUMBER_MATH_PATTERN = re.compile(
     r"(\d+)\s*([+＋➕\-−－ー➖×✖⨯÷➗*＊])\s*(\d+)\s*=\s*(\d+)"
@@ -4021,22 +4024,38 @@ def __replace_symbols(
         text,
     )
 
-    # 単位の b と曖昧な多項式の減算を先に読み、係数と変数を別々に発音する
-    def convert_polynomial_subtraction(match: re.Match[str]) -> str:
-        # 冪乗がある式を対象にし、通常のビット表記を単位変換へ渡す
-        if "^" not in match[0]:
+    # 単位と同じ字の変数を含む多項式の加減算を先に読み、係数と変数を別々に発音する
+    def convert_polynomial_expression(match: re.Match[str]) -> str:
+        # 面積・体積の数量 (「3m^2」「2cm³」) 以外に英字の冪乗を含む項がある式だけを変数の式として読む
+        ## 「2b-3b」のような単位表記の範囲や、「3m^2 - 2m^2」のような単位付きの減算は後段へ渡す
+        if not any(
+            re.search(r"[A-Za-z](?:\^|[⁰¹²³⁴⁵⁶⁷⁸⁹])", term) is not None
+            and re.fullmatch(r"[0-9]+[kcm]?m(?:\^[23]|[²³])", term) is None
+            for term in re.split(r"[ \t]*[-‐−+][ \t]*", match[0])
+        ):
             return match[0]
-        expression = f"{match['left']}マイナス{match['right']}"
+        # 加減算の記号を読みへ置き換える
+        expression = re.sub(
+            r"[ \t]*([-‐−+])[ \t]*",
+            lambda operator: "プラス" if operator[1] == "+" else "マイナス",
+            match[0],
+        )
+        # 英字を冪乗とあわせて英字読みにする
         return re.sub(
-            r"([A-Za-z])(?:\^([0-9]+))?",
+            r"([A-Za-z])(?:\^([0-9]+)|([⁰¹²³⁴⁵⁶⁷⁸⁹]+))?",
             lambda variable: (
                 __ACRONYM_LETTER_YOMI_MAP[variable[1].upper()]
                 + (f"の{variable[2]}乗" if variable[2] is not None else "")
+                + (
+                    f"の{variable[3].translate(__SUPERSCRIPT_DIGIT_TABLE)}乗"
+                    if variable[3] is not None
+                    else ""
+                )
             ),
             expression,
         )
 
-    text = __POLYNOMIAL_SUBTRACTION_PATTERN.sub(convert_polynomial_subtraction, text)
+    text = __POLYNOMIAL_EXPRESSION_PATTERN.sub(convert_polynomial_expression, text)
 
     # 数値の符号は両端の発音に残し、ハイフンは範囲か減算かに応じて読む
     sign_readings = {"-": "マイナス", "−": "マイナス", "+": "プラス", "": ""}
@@ -4299,6 +4318,9 @@ def __replace_symbols(
 
         # 指数部の符号は数式記号の読みと同じ規則で明示する
         sign_text = get_symbol_yomi(sign) if sign != "" else ""
+        # 上付き数字の冪乗と同じく、1文字の変数を英字読みにする
+        ## 英字のまま残すと、係数付きの「2b^2」が後段で「2b」の単位 (ビット) として読まれる
+        base = __ACRONYM_LETTER_YOMI_MAP.get(base.upper(), base)
 
         return f"{base}の{sign_text}{exponent}乗"
 
