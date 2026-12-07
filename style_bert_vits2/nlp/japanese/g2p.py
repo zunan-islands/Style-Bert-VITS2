@@ -275,6 +275,9 @@ def text_to_sep_kata(
             replace_punctuation(parts["string"]),
             parts["pron"].replace("’", ""),
         )
+        # OpenJTalk が無音と判定した顔文字は、BERT の表層にも音素列にも含めない
+        if yomi == "" and parts["pos_group1"] == "顔文字":
+            continue
         """
         ここで `yomi` の取りうる値は以下の通りのはず。
         - `word` が通常単語 → 通常の読み（カタカナ）

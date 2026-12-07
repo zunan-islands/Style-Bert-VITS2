@@ -43,7 +43,7 @@ class NormalizationResult(BaseModel):
     ## pyopenjtalk は漢数字や数字の直後の半角「,」「.」を桁区切りや小数点として読むので、形態素解析にはこちらを渡す
     ## 括弧や中黒も、辞書が語の境界や読みを判定するために必要な形で残す
     analysis_text: str
-    # 語の発音をカタカナへ転写した区間。数値や記号の原文を復元する処理でも転写結果を使う
+    # 語や、コアで原表記のまま読めない単位を転写した区間 (原文を復元する処理でも転写結果を使う)
     transliterations: tuple[NormalizationDetail, ...] = ()
 
 
@@ -136,8 +136,9 @@ __VARIABLE_LIST_PRECEDING_PATTERN = re.compile(
 # 不等号を目に見立てた顔文字を検出し、数式の英数字は読みを保つ
 ## 閉じ括弧の後の「ノ」「ﾉ」は、カタカナ語の先頭なら残し、単独なら顔文字の手として除去する
 __KAOMOJI_PATTERN = re.compile(
-    r"[ヾヽ]?([（(])[ \t\u3000]*[≧≥>＞][ \t\u3000]*[∇▽△ω_]"
-    r"[ \t\u3000]*[≦≤<＜][ \t\u3000]*([）)])(?:[ノﾉ](?![ァ-ヶーｦ-ﾟ]))?"
+    r"[ヾヽ]?[（(][ \t\u3000]*(?:[≧≥>＞][ \t\u3000]*[∇▽△ω_]"
+    r"[ \t\u3000]*[≦≤<＜]|[*＊]?[ノﾉ]ω[ノﾉ]|[\^＾][oO][\^＾])[ \t\u3000]*[）)]"
+    r"(?:[ノﾉ](?![ァ-ヶーｦ-ﾟ]))?"
 )
 # 項目番号や連番に使われる丸囲み数字の文字範囲 (①〜⑳・⓪・⓫〜⓴・⓵〜⓾・❶〜❿・➀〜➉・➊〜➓・㉑〜㊿)
 __CIRCLED_NUMBER_CHARACTERS = r"①-⑳⓪⓫-⓴⓵-⓾❶-❿➀-➉➊-➓㉑-㉟㊱-㊿"
@@ -307,6 +308,18 @@ __NUMBER_COMPARISON_PATTERN = re.compile(
     rf"(?<![A-Za-z0-9_.]){__COMPARISON_TERM}"
     rf"(?:\s*(?:{__COMPARISON_OPERATOR})\s*[+−-]?{__COMPARISON_TERM})+(?![A-Za-z0-9_]|\.\d)"
 )
+# 型名に続き、型引数の開始と終了が揃う山括弧を比較式の前に識別する
+__TYPE_ARGUMENT_NAME = r"[A-Z][A-Za-z0-9_]*(?:\.[A-Z][A-Za-z0-9_]*)*"
+# 入れ子の山括弧と配列接尾辞「[]」を含み得るジェネリクス型引数の1項を表すパターン断片
+__TYPE_ARGUMENT = (
+    rf"{__TYPE_ARGUMENT_NAME}(?:<[ \t]*{__TYPE_ARGUMENT_NAME}"
+    rf"(?:[ \t]*,[ \t]*{__TYPE_ARGUMENT_NAME})*[ \t]*>)?(?:\[\])*"
+)
+# 型名に続き、開閉が揃ったジェネリクス型引数全体 (「List<String>」「Map<String, List<Int>>」など) を比較式の前に検出するパターン
+__GENERIC_TYPE_PATTERN = re.compile(
+    rf"(?<![A-Za-z0-9_.]){__TYPE_ARGUMENT_NAME}<[ \t]*{__TYPE_ARGUMENT}"
+    rf"(?:[ \t]*,[ \t]*{__TYPE_ARGUMENT})*[ \t]*>(?![A-Za-z0-9_>=])"
+)
 # 英字1文字の元号略記で書かれた和暦年月日 (「R6.1.1」「H31.4.30」) を検出するパターン
 __WAREKI_PATTERN = re.compile(
     r"(?<![A-Za-z0-9])([RHS])(\d{1,2})\.(\d{1,2})\.(\d+)(?!\d|\.\d)"
@@ -321,7 +334,11 @@ __ERA_ABBREVIATIONS = {
 }
 # 元号略記に「年」「年度」が続く表記 (「R6年度」「H30年」「R元年」) を検出するパターン
 ## 修士課程の「M1年次」「M2年次」は明治ではなく学年の略記なので除外する
-__WAREKI_YEAR_PATTERN = re.compile(r"(?<![A-Za-z0-9])([MRHST])([1-9][0-9]?|元)年(度)?")
+__WAREKI_YEAR_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9])(?!M[12]年次)([MRHST])([1-9][0-9]?|元)年(度)?"
+)
+# 修士課程の学年表記 (「M1年次」「M2年次」) を検出し、「エムイチ」「エムニ」と読むためのパターン
+__MASTER_COURSE_YEAR_PATTERN = re.compile(r"(?<![A-Za-z0-9])M([12])(?=年次)")
 # 元号に続けて点で区切った和暦の年月日 (「大正15.4.1」「平成元.1.8」) を検出する
 ## 2桁の年を西暦に広げる「98.04.11」の日付や、「6.5.1」の版番号として扱われる前に読む
 __ERA_DOTTED_DATE_PATTERN = re.compile(
@@ -345,7 +362,8 @@ __FRACTION_PATTERN = re.compile(r"(\d+)[/／](\d+)(?![\d号]|\.\d)")
 # 少なくとも片方がスラッシュ分数からなる数量範囲 (「1/2〜1/3カップ」「1/2-1錠」など) を検出するパターン
 ## 暦日の範囲より先に、前後の計量・割合・単位の手掛かりを見て分数として読むかを判定する
 __FRACTION_RANGE_PATTERN = re.compile(
-    r"(?<![\d/.])(\d+)/(\d+)\s*[-〜～~]\s*(\d+)/(\d+)(?![\d/号]|\.\d)"
+    r"(?<![\d/.])(?=\d+(?:/\d+|\s*[-〜～~]\s*\d+/))"
+    r"(?P<start>\d+(?:/\d+)?)\s*[-〜～~]\s*(?P<end>\d+(?:/\d+)?)(?![\d/号]|\.\d)"
 )
 # 計量スプーンの直後の「2分1」を分数とし、所要時間の「2分1秒」は区別する
 __SPOON_FRACTION_PATTERN = re.compile(r"(小さじ|大さじ)\s*(\d+)分(\d+)(?!\d)")
@@ -546,17 +564,18 @@ __CARD_NUMBER_PATTERN = re.compile(
     r"(?P<label>カード番号[ \t\u3000]*(?:は|が|[:：])?[ \t\u3000]*)"
     r"(?P<digits>[0-9]{4}(?:[ \t\u3000]+[0-9]{4}){3})(?![0-9])"
 )
+# クレジットカードの有効期限 (MM/YY 形式) を検出し、月日ではなく「20YY年MM月」として読むパターン
+__CARD_EXPIRY_PATTERN = re.compile(
+    r"(?P<label>(?:カード(?:の)?有効期限(?:[ \t\u3000]*[（(](?i:MM\s*/\s*YY)[)）])?"
+    r"|(?:有効期限[ \t\u3000]*)?[（(]?(?i:MM\s*/\s*YY)[)）]?)"
+    r"[ \t\u3000]*(?:は|が|[:：=])?[ \t\u3000]*)"
+    r"(?P<expiry>(?P<month>0[1-9]|1[0-2])/(?P<year>[0-9]{2}))(?![0-9/]|\.\d)"
+)
 # ISO / ISO/IEC の規格番号 (「ISO 8601」「ISO/IEC 27001-1:2022」など) を検出し、区切り記号を含めて読むパターン
 __ISO_STANDARD_PATTERN = re.compile(
     r"(?<![A-Za-z0-9])(?P<organization>ISO(?:/IEC)?)[ \t\u3000]+"
     r"(?P<standard>[0-9]+)(?:-(?P<part>[0-9]+))?"
     r"(?::(?P<year>[0-9]{4}))?(?![A-Za-z0-9]|[-:]\d)"
-)
-# 会計・決算の文脈で負号を表す三角記号 (「前年比▲3.2%」「営業損益△500万円」など) を検出するパターン
-__ACCOUNTING_SIGN_PATTERN = re.compile(
-    r"(?P<label>(?:前年(?:同期|同月|同四半期)?比|前(?:月|週|年|期)比|増減(?:率|額)?|"
-    r"(?:営業|経常|最終|純)?(?:損益|利益|赤字|黒字))(?:は|が|で|[:：])?[ \t\u3000]*)"
-    r"[▲△][ \t\u3000]*(?=[0-9])"
 )
 # 緯度・経度などの度分秒表記 (「35°41′22″」など) を検出し、プライム記号を「分」「秒」として読むパターン
 __GEOGRAPHIC_ANGLE_PATTERN = re.compile(
@@ -1246,6 +1265,11 @@ __UNIT_PATTERN = re.compile(
 )
 # 分数や分数範囲の直後に単位が続くか (「1/2kg」「1/4-1/2mL」など) を判定するパターン
 __UNIT_AFTER_FRACTION = re.compile(rf"[ \t\u3000]*{__UNIT_EXPRESSION}")
+# 少なくとも片方に単位が付く数値どうしをハイフンでつないだ範囲・減算表記 (「10-20kg」「-5℃-10℃」「5kg - 2kg」など) を検出するパターン
+__UNIT_HYPHEN_RANGE_PATTERN = re.compile(
+    rf"(?<![A-Za-z0-9./])(?<![0-9]-)(?P<start>{__NUMERIC_QUANTITY})[ \t\u3000]*"
+    rf"[-‐–][ \t\u3000]*(?P<end>{__NUMERIC_QUANTITY}[ \t\u3000]*{__UNIT_EXPRESSION})"
+)
 # 単位を伴う分数 (「1/2kg」「3/4L」など) を詳細区間の候補として1まとまりで検出するパターン
 __FRACTION_WITH_UNIT_PATTERN = re.compile(
     rf"(?<![0-9/])[0-9]+[/／][0-9]+[ \t\u3000]*{__UNIT_EXPRESSION}"
@@ -1369,6 +1393,12 @@ __CURRENCY_MAP = {
 __CURRENCY_SYMBOLS = re.escape("".join(__CURRENCY_MAP))
 # 前置通貨記号の文字クラス (全角円記号「￥」とバックスラッシュ「\」も含める)
 __CURRENCY_PREFIX = rf"[{__CURRENCY_SYMBOLS}￥\\]"
+# 会計・決算の文脈で負号を表す三角記号 (「前年比▲3.2%」「営業損益△500万円」など) を検出するパターン
+__ACCOUNTING_SIGN_PATTERN = re.compile(
+    r"(?P<label>(?:前年(?:同期|同月|同四半期)?比|前(?:月|週|年|期)比|増減(?:率|額)?|"
+    r"(?:営業|経常|最終|純)?(?:損益|利益|赤字|黒字))(?:は|が|で|[:：])?[ \t\u3000]*)"
+    rf"[▲△][ \t\u3000]*(?=(?:{__CURRENCY_PREFIX}[ \t]*)?[0-9])"
+)
 # 倍率接尾辞 K・M・B を伴う金額表記 (「$1.5M」「-€200K」「50B$」など) を検出するパターン
 __CURRENCY_MAGNITUDE_PATTERN = re.compile(
     rf"(?<![A-Za-z0-9.])(?P<leading_sign>[-+−])?"
@@ -1518,7 +1548,7 @@ __CHEMICAL_FORMULA_CONTEXT = re.compile(
 ## 「B1」「B2」「B6」はビタミンや地下の階 (「ビルB1」) の用法の方が多いので、紙の大きさに入れず英単語のカタカナ読みの経路に残す
 ## 読みとアクセントはコアの辞書の行が持つ
 __CORE_DICTIONARY_ALPHANUMERIC_WORD_PATTERN = re.compile(
-    r"[1-9](?:S?LDK|DK|LK|K)|[2-4]D|[2-6]G|A(?:10|[0-9])|B(?:10|[03-579])|COVID-19|2in1"
+    r"[1-9](?:S?LDK|DK|LK|K)|[2-4]D|[2-6]G|A(?:10|[0-9])|B(?:10|[03-579])|COVID-19|2in1|Ig[ADEGM]|SpO2"
 )
 # スネークケースの識別子 (「user_name」「max_retry_count」など) を検出し、「アンダーバー」で区切って読むパターン
 __IDENTIFIER_UNDERSCORE_PATTERN = re.compile(
@@ -1678,6 +1708,8 @@ __SYMBOL_REPLACE_MAP = {
     "】": "'",
     "[": "'",
     "]": "'",
+    "［": "'",
+    "］": "'",
     # NFKC 正規化後のハイフン・ダッシュの変種を全て通常半角ハイフン - \u002d に変換
     "\u02d7": "\u002d",  # ˗, Modifier Letter Minus Sign
     "\u2010": "\u002d",  # ‐, Hyphen,
@@ -1973,9 +2005,20 @@ def __normalize_kanji_and_separators(text: str) -> str:
 
     # 行頭の白丸の後に空白や漢数字で始まる語が続くときは、箇条書きの記号として落とす
     ## 番号や数量を表すゼロ、伏せ字、正誤のマルとして使う白丸は後段に渡す
+    # 対になるバツの行がある一覧では、空白付きの白丸を可否の判定として読む
+    if (
+        re.search(r"(?m)^[ \t\u3000]*[×✖⨯❌][ \t\u3000]*\S", text) is None
+        and re.search(r"(?:可否|○[ \t\u3000]*[:：=][ \t\u3000]*(?:使用)?可)", text)
+        is None
+    ):
+        text = re.sub(
+            r"(?m)^[ \t\u3000]*[○◯][ \t\u3000]+(?=[ぁ-んァ-ヿ一-龯])",
+            "",
+            text,
+        )
     text = re.sub(
-        r"(?m)^[ \t\u3000]*[○◯](?:[ \t\u3000]+(?=[ぁ-んァ-ヿ一-龯])"
-        r"|(?=[一二三四五六七八九][一-龯])(?![一二三四五六七八九][一二三四五六七八九十百千万億兆]))",
+        r"(?m)^[ \t\u3000]*[○◯](?=[一二三四五六七八九][一-龯])"
+        r"(?![一二三四五六七八九][一二三四五六七八九十百千万億兆])",
         "",
         text,
     )
@@ -2544,8 +2587,7 @@ def normalize_text(
         readings = iter(address_readings)
         res = re.sub(__ADDRESS_LITERAL_PLACEHOLDER, lambda _: next(readings), res)
 
-    # 読点にすると辞書の読みが変わる文では、形態素解析まで語の間の中黒を渡す
-    ## 一般的な列挙の読点と休止は維持し、数の中黒は各経路の既存の規則に任せる
+    # 中黒をまたぐ辞書語と、読点にすると同じ語の読みが変わる箇所だけ中黒を残す
     word_middle_dot_positions: set[int] = set()
     if "・" in res and (for_irodori or return_analysis_text or return_details):
         number_positions = {
@@ -2559,23 +2601,28 @@ def normalize_text(
             )
         } - number_positions
         if len(word_positions) > 0:
-            comma_separated = "".join(
-                "、" if index in word_positions else character
-                for index, character in enumerate(res)
-            )
-            dictionary_readings: list[str] = []
-            for candidate in (res, comma_separated):
-                _, morphs = pyopenjtalk.run_mecab_detailed(candidate)
-                dictionary_readings.append(
-                    "".join(
-                        morph["features"][8]
-                        for morph in morphs
-                        if morph["is_unknown"] is False
-                        and morph["features"][1] != "記号"
-                    )
+            # 中黒または読点を含む文を形態素解析し、辞書が選んだ各語の文字範囲と読みを返す
+            def dictionary_words(candidate: str) -> list[tuple[tuple[int, int], str]]:
+                return [
+                    (morph["char_span"], morph["features"][8])
+                    for morph in pyopenjtalk.run_mecab_detailed(candidate)[1]
+                    if morph["is_unknown"] is False
+                    and morph["features"][1] not in {"記号", "その他"}
+                ]
+
+            dotted_words = dictionary_words(res)
+            for position in word_positions:
+                if any(start < position < end - 1 for (start, end), _ in dotted_words):
+                    word_middle_dot_positions.add(position)
+                    continue
+                comma_words = dictionary_words(
+                    res[:position] + "、" + res[position + 1 :]
                 )
-            if dictionary_readings[0] != dictionary_readings[1]:
-                word_middle_dot_positions = word_positions
+                # 読点で「加齢」が1語に戻る場合はその境界を採用し、同じ語の読みだけが変わる「小豆・水」は中黒を保つ
+                if dotted_words != comma_words and [
+                    span for span, _ in dotted_words
+                ] == [span for span, _ in comma_words]:
+                    word_middle_dot_positions.add(position)
 
     def finalize(punctuated_text: str) -> str:
         # 結合文字の濁点・半濁点を削除
@@ -2668,12 +2715,50 @@ def __collect_normalization_details(
     """
 
     candidates: list[tuple[int, int, NormalizationCategory, int]] = []
+    contextual_readings: dict[tuple[int, int], str] = {}
 
     # 変換本体は全角英数を半角にしてからパターン照合するので、候補検索も同じ表層で行う
     ## jaconv.z2h() は1文字対1文字のため、開始・終了位置はそのまま原文へ戻せる
     search_text = jaconv.z2h(
         original_text, kana=False, digit=True, ascii=True, ignore="\u3000"
     )
+
+    # 製品名は転写として残し、元の表記を復元する対象を版番号だけにする
+    for match in __PRODUCT_VERSION_PATTERN.finditer(search_text):
+        product_start, product_end = match.span("product")
+        version_start, version_end = match.span("version")
+        product_reading = normalize_text(match["product"], for_irodori=for_irodori)
+        version_reading = normalize_text(match.group(), for_irodori=for_irodori)[
+            len(product_reading) :
+        ]
+        candidates.extend(
+            (
+                (product_start, product_end, "transliteration", 2),
+                (version_start, version_end, "number", 2),
+            )
+        )
+        contextual_readings[product_start, product_end] = product_reading
+        contextual_readings[version_start, version_end] = version_reading
+
+    # 有効期限の読みは直前の欄名で決まるが、復元する区間には欄名を含めない
+    for match in __CARD_EXPIRY_PATTERN.finditer(search_text):
+        start, end = match.span("expiry")
+        candidates.append((start, end, "date", 2))
+        contextual_readings[start, end] = (
+            f"{2000 + int(match['year'])}年{int(match['month'])}月"
+        )
+
+    # 型名や型引数の転写を保ったまま山括弧の元の記号を復元できるようにする
+    type_brackets: set[int] = set()
+    for match in __GENERIC_TYPE_PATTERN.finditer(search_text):
+        for position in range(match.start(), match.end()):
+            bracket = search_text[position]
+            if bracket in "<>":
+                type_brackets.add(position)
+                candidates.append((position, position + 1, "symbol", 48))
+                contextual_readings[position, position + 1] = (
+                    ("〈" if bracket == "<" else "〉") if for_irodori is True else "'"
+                )
 
     # 既存の変換パターンを同じ優先順位付き候補へ集め、変換本体と詳細抽出の対象を一致させる
     pattern_candidates: list[tuple[re.Pattern[str], NormalizationCategory, int]] = [
@@ -2684,7 +2769,6 @@ def __collect_normalization_details(
         (__VIDEO_MODE_PATTERN, "unit", 2),
         (__IPV4_ADDRESS_PATTERN, "number", 2),
         (__LABELED_DOTTED_VERSION_PATTERN, "number", 2),
-        (__PRODUCT_VERSION_PATTERN, "number", 2),
         (__IDENTIFICATION_NUMBER_PATTERN, "number", 2),
         (__CARD_NUMBER_PATTERN, "number", 2),
         (__ISO_STANDARD_PATTERN, "number", 2),
@@ -2724,6 +2808,7 @@ def __collect_normalization_details(
         (__SIGNED_CURRENCY_PATTERN, "unit", 21),
         (__CURRENCY_MAGNITUDE_PATTERN, "unit", 21),
         (__NUMBER_RANGE_PATTERN, "number", 23),
+        (__UNIT_HYPHEN_RANGE_PATTERN, "number", 23),
         (__MIXED_NUMBER_RANGE_PATTERN, "number", 24),
         (__SYMBOLIC_MINUS_PATTERN, "number", 25),
         (__NUMBER_MATH_PATTERN, "number", 26),
@@ -2771,6 +2856,10 @@ def __collect_normalization_details(
         candidates.extend(
             (match.start(), match.end(), category, priority)
             for match in pattern.finditer(search_text)
+            if pattern is not __NUMBER_COMPARISON_PATTERN
+            or not any(
+                match.start() <= position < match.end() for position in type_brackets
+            )
         )
 
     candidates.extend(
@@ -2787,6 +2876,14 @@ def __collect_normalization_details(
 
     # 数字まで含めて、会計の負号と符号付きの割合・金額を一つの区間にする
     for match in __ACCOUNTING_SIGN_PATTERN.finditer(search_text):
+        magnitude = __CURRENCY_MAGNITUDE_PATTERN.match(search_text, match.end())
+        if magnitude is not None:
+            start, end = match.end("label"), magnitude.end()
+            candidates.append((start, end, "unit", 0))
+            contextual_readings[start, end] = "マイナス" + normalize_text(
+                magnitude.group(), for_irodori=for_irodori
+            )
+            continue
         amount = re.match(
             r"[0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?(?:%|[万億兆]?[円ドル])?",
             search_text[match.end() :],
@@ -2950,6 +3047,20 @@ def __collect_normalization_details(
             if normalized_range.endswith("から"):
                 candidates.append((start, range_end, "number", 23))
 
+    currency_range_separators: set[tuple[int, int]] = set()
+    previous_amount_end: int | None = None
+    for amount in __CURRENCY_MAGNITUDE_PATTERN.finditer(search_text):
+        if (
+            previous_amount_end is not None
+            and re.fullmatch(
+                r"[ \t\u3000]*[〜～~][ \t\u3000]*",
+                search_text[previous_amount_end : amount.start()],
+            )
+            is not None
+        ):
+            currency_range_separators.add((previous_amount_end, amount.start()))
+        previous_amount_end = amount.end()
+
     details: list[NormalizationDetail] = []
     occupied_until = 0
     for start, end, category, _priority in sorted(
@@ -2964,10 +3075,11 @@ def __collect_normalization_details(
             continue
 
         original_fragment = original_text[start:end]
-        normalized_fragment = normalize_text(
-            original_fragment,
-            for_irodori=for_irodori,
-        )
+        normalized_fragment = contextual_readings.get((start, end))
+        if normalized_fragment is None:
+            normalized_fragment = normalize_text(
+                original_fragment, for_irodori=for_irodori
+            )
         # 表記が変わらない候補は出力位置の計算を省く
         if normalized_fragment == original_fragment and not (
             __CLI_OPTION_PATTERN.fullmatch(search_text[start:end]) is not None
@@ -2981,8 +3093,12 @@ def __collect_normalization_details(
             if details
             else (0, 0)
         )
-        before_norm = normalize_text(
-            original_text[anchor_original_end:start], for_irodori=for_irodori
+        before_norm = (
+            "から"
+            if (anchor_original_end, start) in currency_range_separators
+            else normalize_text(
+                original_text[anchor_original_end:start], for_irodori=for_irodori
+            )
         )
         normalized_start = anchor_normalized_end + len(before_norm)
         # × の「かける」は前後の文字で決まるので、前後1文字を含めて変換し中央の読みを取る
@@ -3059,6 +3175,14 @@ def __collect_normalization_details(
         # 「1/2」を前後の文字列から分数と判定した区間は、日付ではなく数値の区間として記録する
         if category == "date" and "ぶんの" in normalized_fragment:
             category = "number"
+
+        # 上付き指数を含む単位は、原表記をコアへ戻すと句点と同じ形態素にまとめられる
+        ## 発音の転写を残し、入力にない文末句点を除外して原文の座標を保つ
+        if for_irodori is True and any(
+            re.search(r"[²³]", match.group()) is not None
+            for match in __UNIT_PATTERN.finditer(search_text, start, end)
+        ):
+            category = "transliteration"
 
         details.append(
             NormalizationDetail(
@@ -3432,6 +3556,15 @@ def __replace_symbols(
         return sign_text + amount + __CURRENCY_MAP[currency]
 
     # バイトや英字の処理が K・M・B を単位と解釈する前に金額を確定する
+    ## 会計の三角記号は、通貨の先頭記号を読みへ変える前に負号として渡す
+    text = __ACCOUNTING_SIGN_PATTERN.sub(
+        lambda match: (
+            match["label"] + "-"
+            if __CURRENCY_MAGNITUDE_PATTERN.match(match.string, match.end()) is not None
+            else match.group()
+        ),
+        text,
+    )
     text = __CURRENCY_MAGNITUDE_PATTERN.sub(convert_currency_magnitude, text)
 
     # Python の版番号に付く t はフリースレッド版の識別子として読む
@@ -3504,6 +3637,11 @@ def __replace_symbols(
     ## ここまでで URL・メールの記号は文字列化されるため、"://" のような並びは残っておらず、誤検出を回避しやすい
     ## （この段階で畳み込むことで、後段の記号読み変換に到達する前に区切り線を排除できる）
     text = collapse_divider_blocks(text)
+
+    # 型引数の両端を括弧として残し、比較式の「小なり」と区別する
+    text = __GENERIC_TYPE_PATTERN.sub(
+        lambda match: match.group().replace("<", "〈").replace(">", "〉"), text
+    )
 
     # 「<=」「>=」「!=」の等号を含め、連鎖比較式の演算子を一度に展開する
     text = __NUMBER_COMPARISON_PATTERN.sub(
@@ -3676,6 +3814,10 @@ def __replace_symbols(
         lambda match: f"{__ERA_ABBREVIATIONS[match[1]][0]}{match[2]}年{match[3] or ''}",
         text,
     )
+    # 修士課程の年次の数は、機種名などに続く英語の数と区別して読む
+    text = __MASTER_COURSE_YEAR_PATTERN.sub(
+        lambda match: "エム" + {"1": "イチ", "2": "ニ"}[match[1]], text
+    )
 
     # 元号に続く「15.4.1」は和暦の年月日なので、2桁の年を西暦に広げずに「大正15年4月1日」と書く
     ## 年は「元」と和暦の省略表記と同じ1〜99だけを有効にし、範囲外の「平成0.1.8」は書き換えない
@@ -3809,6 +3951,15 @@ def __replace_symbols(
     # NFKC で展開される面積・速さの記号は、日付や分数の判定でも単位として照合する
     text = text.translate(__UNIT_COMPATIBILITY_TABLE)
 
+    # 明示されたカードの月／年と、ハイフンでつないだ単位付きの範囲を日付より先に読む
+    text = __CARD_EXPIRY_PATTERN.sub(
+        lambda match: (
+            f"{match['label']}{2000 + int(match['year'])}年{int(match['month'])}月"
+        ),
+        text,
+    )
+    text = __UNIT_HYPHEN_RANGE_PATTERN.sub(r"\g<start>から\g<end>", text)
+
     # 範囲全体の前後にある計量・割合・単位の手掛かりから、両端を分数として読むか判定して展開する
     def convert_fraction_range(match: re.Match[str]) -> str:
         before = match.string[: match.start()]
@@ -3820,9 +3971,15 @@ def __replace_symbols(
             and __UNIT_AFTER_FRACTION.match(match.string, match.end()) is None
         ):
             return match.group()
-        left = convert_fraction_values(match[1], match[2], f"{match[1]}/{match[2]}")
-        right = convert_fraction_values(match[3], match[4], f"{match[3]}/{match[4]}")
-        return f"{left}から{right}"
+        readings: list[str] = []
+        for endpoint in (match["start"], match["end"]):
+            numerator, slash, denominator = endpoint.partition("/")
+            readings.append(
+                convert_fraction_values(numerator, denominator, endpoint)
+                if slash == "/"
+                else endpoint
+            )
+        return "から".join(readings)
 
     # 計量・割合の手掛かりが両端を修飾する範囲を、暦日の範囲より先に読む
     text = __FRACTION_RANGE_PATTERN.sub(convert_fraction_range, text)

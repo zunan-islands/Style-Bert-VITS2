@@ -7439,3 +7439,32 @@ def test_normalize_text_return_details_preserves_preceding_postal_heading(
     assert mark_detail.normalized_text == ""
     assert mark_detail.normalized_start == 4
     assert mark_detail.normalized_end == 4
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("搭載レンズは24-105mm", "搭載レンズは24から105ミリメートル"),
+        ("距離は２－３ｋｍ", "距離は2から3キロメートル"),
+        ("長さは2 - 3cm", "長さは2から3センチメートル"),
+        ("電話は03-1234-5678", "電話は03-1234-5678"),
+        ("東京都千代田区1-2-3", "東京都千代田区1の2の3"),
+        ("型番はRX-78-2", "型番はRX782"),
+        (
+            "カードの有効期限（MM/YY）は05／28です",
+            "カードの有効期限（MM/YY）は2028年5月です",
+        ),
+        ("カード有効期限: 12/30", "カード有効期限、2030年12月"),
+        ("旅行の有効期限は05/28", "旅行の有効期限は5月28日"),
+        ("5/28", "5月28日"),
+        ("前年同期比▲$1.2M", "前年同期比マイナス百二十万ドル"),
+        ("営業利益△€2.5K", "営業利益マイナス二千五百ユーロ"),
+        ("1/2〜1カップ", "二ぶんの一から1カップ"),
+        ("小さじ1〜1/2", "小さじ1から二ぶんの一"),
+        ("開催日は1/2〜1/3", "開催日は1月2日から1月3日"),
+    ],
+)
+def test_normalize_quantities_and_dates_by_context(text: str, expected: str) -> None:
+    """単位付きの範囲、カードの期限、会計の負号と計量分数を文脈に合わせて読む。"""
+
+    assert normalize_text(text, for_irodori=True) == expected

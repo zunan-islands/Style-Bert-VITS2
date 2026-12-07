@@ -22,11 +22,16 @@ from style_bert_vits2.nlp.japanese.normalizer import normalize_text
         ("平均３．５日から", "サンテンゴニチカラ"),
         ("納期は1.5日です", "イッテンゴニチ"),
         ("REITを買う", "リート"),
+        ("ＶＩＳＡとマスターカード", "ビザトマスターカード"),
+        ("VISAカード", "ビザカード"),
         ("SAに寄る", "エスエイ"),
         ("LAに着く", "エルエー"),
         ("海・空港", "カイクーコー"),
         ("小豆・水", "アズキミズ"),
         ("上・下流コスト", "ジョーカリューコスト"),
+        ("上・下水道", "ジョーゲスイドー"),
+        ("遺伝・加齢", "イデンカレー"),
+        ("伊豆大島・三原山", "イズオーシマミハラヤマ"),
         ("○一方", "イッポー"),
         ("○一般のお客様", "イッパン"),
         ("一勝〇敗", "イッショーゼロハイ"),
@@ -45,6 +50,13 @@ from style_bert_vits2.nlp.japanese.normalizer import normalize_text
         ("東京衣裳（株）", "カブシキガイシャ"),
         ("涼一『君のセンス…』", "キミノセンス"),
         ("『寒い朝』", "サムイアサ"),
+        ("葉ネギの「九条ネギ」", "クジョーネギ"),
+        ("九十九（同十一）年", "キュージューキュードージューイチネン"),
+        ("使用可否\n○ 鉛筆\n× ボールペン", "マルエンピツバツボールペン"),
+        ("M1年次に履修する", "エムイチネンジニリシュー"),
+        ("M2年次", "エムニネンジ"),
+        ("IgG抗体", "アイジージーコータイ"),
+        ("SpO2を測る", "エスピーオーニ"),
         ("真〈本当の〉", "シンホントーノ"),
         ("宗廣真澄ピアノリサイタル", "ムネヒロマスミ"),
         ("石伏叡齋師", "エーサイシ"),
@@ -116,6 +128,7 @@ def test_normalizer_tracks_contextual_number_spans(
     [
         ("海・空港", "海,空港", "海・空港"),
         ("小豆・水", "小豆,水", "小豆・水"),
+        ("小豆・水と遺伝・加齢", "小豆,水と遺伝,加齢", "小豆・水と遺伝、加齢"),
         ("涼一「君に任せる」", "涼一'君に任せる'", "涼一「君に任せる」"),
         ("東京衣裳（株）", "東京衣裳'株'", "東京衣裳（株）"),
         ("涼一『君のセンス…』", "涼一'君のセンス...'", "涼一『君のセンス...』"),
@@ -355,10 +368,10 @@ def test_normalizer_context_reaches_default_dictionary_pronunciation(
         ("条件はcount<=10", "条件はカウント小なりイコール10", "count<=10"),
         ("x²>=y²", "エックスの2乗大なりイコールワイの2乗", "x²>=y²"),
         ("x²", "エックスの2乗", "x²"),
-        ("Ubuntu 22.04.1を使用", "ウブンツ二十二点ゼロ四点一を使用", "Ubuntu 22.04.1"),
-        ("Node.js 20.11.1", "ノードジェイエス二十点十一点一", "Node.js 20.11.1"),
-        ("Next.js 20.11.1", "ネクストジェイエス二十点十一点一", "Next.js 20.11.1"),
-        ("Vue.js 3.05.0", "ビュージェイエス三点ゼロ五点ゼロ", "Vue.js 3.05.0"),
+        ("Ubuntu 22.04.1を使用", "ウブンツ二十二点ゼロ四点一を使用", "22.04.1"),
+        ("Node.js 20.11.1", "ノードジェイエス二十点十一点一", "20.11.1"),
+        ("Next.js 20.11.1", "ネクストジェイエス二十点十一点一", "20.11.1"),
+        ("Vue.js 3.05.0", "ビュージェイエス三点ゼロ五点ゼロ", "3.05.0"),
         (
             "受付番号は20261207",
             "受付番号はニーゼロニーロクイチニーゼロナナ",
@@ -476,7 +489,9 @@ def test_normalizer_preserves_spoken_signs_groups_and_units(
 
     result = normalize_text(text, for_irodori=for_irodori, return_details=True)
     assert expected_reading in pyopenjtalk.g2p(result.analysis_text, kana=True)
-    assert source_fragment in [detail.original_text for detail in result.details]
+    assert source_fragment in [
+        detail.original_text for detail in result.details + result.transliterations
+    ]
 
 
 @pytest.mark.parametrize("for_irodori", [False, True])
@@ -541,6 +556,53 @@ def test_normalizer_context_details_restore_source(for_irodori: bool) -> None:
             + restored[detail.normalized_end :]
         )
     assert restored == source
+
+
+@pytest.mark.parametrize(
+    ("text", "restored_text", "sources", "transliterations"),
+    [
+        ("Python 3.12.1", "パイソン3.12.1", ["3.12.1"], ["Python"]),
+        ("Ubuntu 22.04.1", "ウブンツ22.04.1", ["22.04.1"], ["Ubuntu"]),
+        ("Next.js 20.11.1", "ネクストジェイエス20.11.1", ["20.11.1"], ["Next.js"]),
+        ("List<String>型", "リスト<ストリング>型", ["<", ">"], []),
+        (
+            "Map<String,List<Integer>>型",
+            "マップ<ストリング、リスト<インテジャー>>型",
+            ["<", "<", ">", ">"],
+            [],
+        ),
+        ("$2K〜$3K", "$2Kから$3K", ["$2K", "$3K"], []),
+        ("前年同期比▲$1.2M", "前年同期比▲$1.2M", ["▲$1.2M"], []),
+        ("カード有効期限は05/28", "カード有効期限は05/28", ["05/28"], []),
+        ("密度は1g/cm³", "密度は1グラムマイ立方センチメートル", [], ["1g/cm³"]),
+        ("密度は1g/cm³。", "密度は1グラムマイ立方センチメートル。", [], ["1g/cm³"]),
+        ("面積は2cm²", "面積は2平方センチメートル", [], ["2cm²"]),
+    ],
+)
+def test_normalizer_keeps_pronunciation_when_restoring_source(
+    text: str, restored_text: str, sources: list[str], transliterations: list[str]
+) -> None:
+    """数値や記号を原文に戻すとき、発音に必要な転写と位置対応を保つ。"""
+
+    result = normalize_text(text, for_irodori=True, return_details=True)
+    assert [detail.original_text for detail in result.details] == sources
+    assert [
+        detail.original_text for detail in result.transliterations
+    ] == transliterations
+    for detail in result.details + result.transliterations:
+        assert text[detail.original_start : detail.original_end] == detail.original_text
+        assert (
+            result.text[detail.normalized_start : detail.normalized_end]
+            == detail.normalized_text
+        )
+    restored = result.text
+    for detail in reversed(result.details):
+        restored = (
+            restored[: detail.normalized_start]
+            + detail.original_text
+            + restored[detail.normalized_end :]
+        )
+    assert restored == restored_text
 
 
 @pytest.mark.parametrize(

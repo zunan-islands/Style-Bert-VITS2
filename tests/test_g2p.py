@@ -19,7 +19,7 @@ from style_bert_vits2.nlp import (
     bert_models,
     clean_text_with_given_phone_tone,
 )
-from style_bert_vits2.nlp.japanese.g2p import adjust_word2ph, text_to_sep_kata
+from style_bert_vits2.nlp.japanese.g2p import adjust_word2ph, g2p, text_to_sep_kata
 from style_bert_vits2.nlp.japanese.g2p_utils import (
     kata_tone2phone_tone,
     phone_tone2kata_tone,
@@ -34,6 +34,49 @@ NANAIRO_PAUSE_TEXT = (
 NANAIRO_ANGER_TEXT = (
     "センパイってば,寧々先輩となんか2人だけのヒミツの話があったっぽいし😠"
 )
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_surface", "expected_reading"),
+    [
+        ("[速報]地震です。", "'速報'地震です.", "'ソクホー'ジシンデス."),
+        ("備考［案内］を読む。", "備考'案内'を読む.", "ビコー'アンナイ'ヲヨム."),
+        ("楽しい(*ﾉωﾉ)", "楽しい", "タノシイ"),
+        ("楽しい(^o^)", "楽しい", "タノシイ"),
+        ("東京衣裳（株）", "東京衣裳'株'", "トーキョーイショーカブシキガイシャ"),
+    ],
+)
+def test_g2p_keeps_brackets_and_silent_faces_aligned(
+    text: str, expected_surface: str, expected_reading: str
+) -> None:
+    """顔文字を音素と表層から除き、括弧を含む本文と BERT のトークンを揃える。"""
+
+    _, phones, tones, word2ph, sep_text, sep_kata, _ = clean_text_with_given_phone_tone(
+        text=text,
+        language=Languages.JP,
+        raise_yomi_error=True,
+    )
+    assert sep_text is not None and sep_kata is not None
+    bert_text = "".join(sep_text)
+    assert bert_text == expected_surface
+    assert "".join(sep_kata) == expected_reading
+    tokenizer = bert_models.load_tokenizer(Languages.JP)
+    assert len(word2ph) == len(tokenizer(bert_text)["input_ids"])
+    _assert_phone_tone_word2ph_consistency(phones, tones, word2ph)
+
+
+def test_g2p_discards_a_face_silenced_by_openjtalk() -> None:
+    """解析用テキストの顔文字を OpenJTalk が無音にした場合、BERT へも送らない。"""
+
+    phones, tones, word2ph, sep_text, sep_kata, _ = g2p(
+        "楽しい'ノωノ'", analysis_text="楽しい（ノωノ）", raise_yomi_error=True
+    )
+    assert sep_text == ["楽しい"]
+    assert sep_kata == ["タノシイ"]
+    assert len(word2ph) == len(
+        bert_models.load_tokenizer(Languages.JP)("楽しい")["input_ids"]
+    )
+    _assert_phone_tone_word2ph_consistency(phones, tones, word2ph)
 
 
 def _assert_phone_tone_word2ph_consistency(
