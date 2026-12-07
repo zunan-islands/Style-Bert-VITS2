@@ -332,12 +332,192 @@ def test_normalizer_context_reaches_default_dictionary_pronunciation(
 
 
 @pytest.mark.parametrize("for_irodori", [False, True])
+@pytest.mark.parametrize(
+    ("text", "expected", "source_fragment"),
+    [
+        (
+            "クランベリージュース1/3～1/2カップ",
+            "クランベリージュース三ぶんの一から二ぶんの一カップ",
+            "1/3～1/2",
+        ),
+        ("勝率は1/2〜2/3", "勝率は二ぶんの一から三ぶんの二", "1/2〜2/3"),
+        ("小さじ1/2-2/3", "小さじ二ぶんの一から三ぶんの二", "1/2-2/3"),
+        ("開催日は4/1〜4/3", "開催日は4月1日から4月3日", "4/1〜4/3"),
+        ("裸の1/2", "裸の1月2日", "1/2"),
+        ("損益は△500万円", "損益はマイナス500万円", "△500万円"),
+        ("図は△3と▲の印", "図は3との印", None),
+        ("売上は$2.5B", "売上は二十五億ドル", "$2.5B"),
+        ("予算は$1.2M", "予算は百二十万ドル", "$1.2M"),
+        ("手数料は-€1.5K", "手数料はマイナス千五百ユーロ", "-€1.5K"),
+        ("手数料は1.5K€", "手数料は千五百ユーロ", "1.5K€"),
+        ("$1,200と3B", "1200ドルと3バイト", None),
+        ("条件はcount>=10", "条件はカウント大なりイコール10", "count>=10"),
+        ("条件はcount<=10", "条件はカウント小なりイコール10", "count<=10"),
+        ("x²>=y²", "エックスの2乗大なりイコールワイの2乗", "x²>=y²"),
+        ("x²", "エックスの2乗", "x²"),
+        ("Ubuntu 22.04.1を使用", "ウブンツ二十二点ゼロ四点一を使用", "Ubuntu 22.04.1"),
+        ("Node.js 20.11.1", "ノードジェイエス二十点十一点一", "Node.js 20.11.1"),
+        ("Next.js 20.11.1", "ネクストジェイエス二十点十一点一", "Next.js 20.11.1"),
+        ("Vue.js 3.05.0", "ビュージェイエス三点ゼロ五点ゼロ", "Vue.js 3.05.0"),
+        (
+            "受付番号は20261207",
+            "受付番号はニーゼロニーロクイチニーゼロナナ",
+            "受付番号は20261207",
+        ),
+        (
+            "注文番号は20261207",
+            "注文番号はニーゼロニーロクイチニーゼロナナ",
+            "注文番号は20261207",
+        ),
+        ("発行日は20261207", "発行日は2026年12月7日", "20261207"),
+        (
+            "ISO 8601-1:2019を参照",
+            "アイエスオー8601ハイフン1コロン二千十九を参照",
+            "ISO 8601-1:2019",
+        ),
+        ("ISO 9001:2015", "アイエスオー9001コロン二千十五", "ISO 9001:2015"),
+        ("16:9", "十六タイ九", "16:9"),
+        ("静電容量は5F〜10Fです", "静電容量は5ファラドから10ファラドです", "5F〜10F"),
+        ("静電容量は5〜10F", "静電容量は5ファラドから10ファラド", "5〜10F"),
+        ("受付は4F〜8F", "受付は4階から8階", "4F〜8F"),
+        ("抵抗は10mΩ", "抵抗は10ミリオーム", "10mΩ"),
+        ("配合比は1:1.5", "配合比は一タイ一点五", "1:1.5"),
+        (
+            r"C:\ログ\20260401.txt",
+            "シーコロンバックスラッシュログバックスラッシュ20260401ドットティーエックスティー",
+            r"C:\ログ\20260401.txt",
+        ),
+        (
+            r"C:\ログ",
+            "シーコロンバックスラッシュログ",
+            r"C:\ログ",
+        ),
+        (
+            "/var/log/2026/04/01",
+            "スラッシュバースラッシュログスラッシュ2026スラッシュ04スラッシュ01",
+            "/var/log/2026/04/01",
+        ),
+        (r"\500", "500円", None),
+        ("ポンプの流量は5m³/min", "ポンプの流量は5立方メートル毎分", "5m³/min"),
+        ("密度は1g/cm³", "密度は1グラムマイ立方センチメートル", "1g/cm³"),
+        ("5m³/h", "5立方メートル毎時", "5m³/h"),
+        ("硫酸H₂SO₄を使う", "硫酸エイチツーエスオーフォーを使う", "H₂SO₄"),
+        ("化学式はH₂SO₄", "化学式はエイチツーエスオーフォー", "H₂SO₄"),
+        (
+            "化学式はCa(OH)₂",
+            "化学式はシーエーカッコオーエイチカッコトジツー",
+            "Ca(OH)₂",
+        ),
+        ("R8年度の予算", "令和8年度の予算", "R8年度"),
+        ("H31年4月", "平成31年4月", "H31年"),
+        ("T元年", "大正元年", "T元年"),
+        ("型番R8", "型番アールエイト", None),
+        ("R8.4.1", "令和8年4月1日", "R8.4.1"),
+        ("北緯35°41′22″", "北緯35度41分22秒", "35°41′22″"),
+        ("東経139°41′", "東経139度41分", "139°41′"),
+        ("東経139度41′", "東経139度41分", "139度41′"),
+        ("f′", "fプライム", "′"),
+        ("--versionを指定", "ハイフンハイフンバージョンを指定", "--version"),
+        ("-versionを指定", "ハイフンバージョンを指定", "-version"),
+        ("versionを指定", "バージョンを指定", None),
+        ("文章—後半", "文章-後半", None),
+        ("Dr.Pepperを飲む", "ドクターペッパーを飲む", "Dr.Pepper"),
+        ("Mr.Childrenを聴く", "ミスターチルドレンを聴く", "Mr.Children"),
+        ("OneDriveとDropbox", "ワンドライブとドロップボックス", "OneDrive"),
+        ("受付は9:00-17:30", "受付は九時から十七時30分", "9:00-17:30"),
+        ("電話は03-1234-5678", "電話は03-1234-5678", None),
+        ("東京都千代田区1-2-3", "東京都千代田区1の2の3", None),
+    ],
+)
+def test_normalizer_distinguishes_notation_from_ordinary_text(
+    for_irodori: bool, text: str, expected: str, source_fragment: str | None
+) -> None:
+    """文脈に合った読みと、対応する原文の区間を返す。"""
+
+    result = normalize_text(text, for_irodori=for_irodori, return_details=True)
+    assert result.text == expected
+    details = sorted(
+        result.details + result.transliterations,
+        key=lambda detail: detail.original_start,
+    )
+    if source_fragment is not None:
+        assert source_fragment in [detail.original_text for detail in details]
+
+    original_end = normalized_end = 0
+    for detail in details:
+        assert original_end <= detail.original_start <= detail.original_end
+        assert normalized_end <= detail.normalized_start <= detail.normalized_end
+        assert text[detail.original_start : detail.original_end] == detail.original_text
+        assert (
+            expected[detail.normalized_start : detail.normalized_end]
+            == detail.normalized_text
+        )
+        original_end, normalized_end = detail.original_end, detail.normalized_end
+
+
+@pytest.mark.parametrize("for_irodori", [False, True])
+@pytest.mark.parametrize(
+    ("text", "expected_reading", "source_fragment"),
+    [
+        ("前年同期比▲3.2％", "マイナスサンテンニパーセント", "▲3.2％"),
+        ("損益は△500万円", "マイナスゴヒャクマンエン", "△500万円"),
+        (
+            "カード番号は4111 1111 1111 1111",
+            "ヨンイチイチイチ、イチイチイチイチ、イチイチイチイチ、イチイチイチイチ",
+            "カード番号は4111 1111 1111 1111",
+        ),
+        ("密度は1g/cm³", "グラムマイリッポーセンチメートル", "1g/cm³"),
+    ],
+)
+def test_normalizer_preserves_spoken_signs_groups_and_units(
+    for_irodori: bool, text: str, expected_reading: str, source_fragment: str
+) -> None:
+    """負号、カード番号の4桁区切り、密度の分母を実際の発音まで渡す。"""
+
+    result = normalize_text(text, for_irodori=for_irodori, return_details=True)
+    assert expected_reading in pyopenjtalk.g2p(result.analysis_text, kana=True)
+    assert source_fragment in [detail.original_text for detail in result.details]
+
+
+@pytest.mark.parametrize("for_irodori", [False, True])
+def test_normalizer_source_reconstruction_preserves_transliterated_words(
+    for_irodori: bool,
+) -> None:
+    """発話の照合用に数値を戻す利用先へカタカナ読みを渡す。"""
+
+    text = "GitHubとOpenAIとPayPayとMacBook、配合比は1:1.5"
+    result = normalize_text(text, for_irodori=for_irodori, return_details=True)
+    assert [detail.original_text for detail in result.transliterations] == [
+        "GitHub",
+        "OpenAI",
+        "PayPay",
+        "MacBook",
+    ]
+    separator = "、" if for_irodori is True else ","
+    restored = result.text
+    for detail in reversed(result.details):
+        restored = (
+            restored[: detail.normalized_start]
+            + detail.original_text
+            + restored[detail.normalized_end :]
+        )
+    assert (
+        restored
+        == f"ギットハブとオープンエーアイとペイペイとマックブック{separator}配合比は1:1.5"
+    )
+
+
+@pytest.mark.parametrize("for_irodori", [False, True])
 def test_normalizer_context_details_restore_source(for_irodori: bool) -> None:
     """複数の置換を含む文章から、元の順序と位置で元の表記を復元する。"""
 
     source = "10⁶とA>Bと①②とOneDriveと10⁶と1/2kgと色コードは#09a2BB"
     result = normalize_text(source, for_irodori=for_irodori, return_details=True)
-    assert [detail.original_text for detail in result.details] == [
+    all_details = sorted(
+        result.details + result.transliterations,
+        key=lambda detail: detail.original_start,
+    )
+    assert [detail.original_text for detail in all_details] == [
         "10⁶",
         "A>B",
         "①②",
@@ -347,7 +527,7 @@ def test_normalizer_context_details_restore_source(for_irodori: bool) -> None:
         "#09a2BB",
     ]
     restored = result.text
-    for detail in reversed(result.details):
+    for detail in reversed(all_details):
         assert (
             source[detail.original_start : detail.original_end] == detail.original_text
         )
