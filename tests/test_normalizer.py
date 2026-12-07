@@ -1764,6 +1764,13 @@ def test_normalize_numeric_identifiers_before_general_numbers(
     )
     assert result.text == expected
     assert result.analysis_text == expected
+    if text == "192.168.0.1":
+        (ipv4,) = result.details
+        assert ipv4.category == "number"
+        assert ipv4.original_text == text
+        assert ipv4.normalized_text == expected
+    elif text == "合計777777個":
+        assert not result.details
     for detail in result.details:
         assert text[detail.original_start : detail.original_end] == detail.original_text
         assert (
@@ -1983,6 +1990,7 @@ def test_url_leaves_the_following_clause_comma_outside(
         ("'", "'"),
         ("(", ")"),
         ("（", "）"),
+        ("('", "')"),
         ("（'", "'）"),
     ],
 )
@@ -2011,6 +2019,60 @@ def test_quoted_url_includes_its_trailing_punctuation(
         == detail.normalized_text
     )
     assert result.text[detail.normalized_end + len(closing) :] == "を開く"
+
+
+@pytest.mark.parametrize("for_irodori", [False, True])
+@pytest.mark.parametrize(
+    ("source", "url", "reading_suffix", "analysis_suffix"),
+    [
+        (
+            "https://example.org/wiki/ACME_(Inc.)",
+            "https://example.org/wiki/ACME_(Inc.)",
+            "インクドット,'",
+            "インクドット,）",
+        ),
+        (
+            "「See https://example.com/help.」",
+            "https://example.com/help",
+            "ヘルプ",
+            "ヘルプ.」",
+        ),
+        (
+            "（https://example.com/docs）を開く",
+            "https://example.com/docs",
+            "ドックス",
+            "ドックス）を開く",
+        ),
+        (
+            "https://example.com/a/3.14.../next",
+            "https://example.com/a/3.14.../next",
+            "3ドット,14ドット,ドット,ドット,スラッシュ,ネクスト",
+            "3ドット,14ドット,ドット,ドット,スラッシュ,ネクスト",
+        ),
+    ],
+)
+def test_url_boundaries_preserve_original_spans(
+    source: str, url: str, reading_suffix: str, analysis_suffix: str, for_irodori: bool
+) -> None:
+    """URL 内の括弧と省略点を読み、本文を区切る閉じ括弧と句点を区間外に残す。"""
+
+    result = normalize_text(source, for_irodori=for_irodori, return_details=True)
+    (detail,) = result.details
+    assert detail.category == "url"
+    assert (
+        detail.original_text
+        == source[detail.original_start : detail.original_end]
+        == url
+    )
+    assert (
+        result.text[detail.normalized_start : detail.normalized_end]
+        == detail.normalized_text
+    )
+    if for_irodori:
+        reading_suffix = reading_suffix.replace(",", "、").replace("'", "）")
+        analysis_suffix = analysis_suffix.replace(",", "、").replace(".」", "。」")
+    assert detail.normalized_text.endswith(reading_suffix)
+    assert result.analysis_text.endswith(analysis_suffix)
 
 
 def test_normalize_text_divider_blocks():

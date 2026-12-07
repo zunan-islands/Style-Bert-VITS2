@@ -183,6 +183,135 @@ def test_acceptance_list_preserves_circles_only_in_its_block(
     ] == ["", "マル"]
 
 
+@pytest.mark.parametrize("for_irodori", [False, True])
+@pytest.mark.parametrize("heading", ["申込可否", "凡例 ○：使用可"])
+@pytest.mark.parametrize("circle", ["○\ufe0f", "◯\ufe0e"])
+def test_acceptance_heading_applies_to_the_next_block_only(
+    heading: str, circle: str, for_irodori: bool
+) -> None:
+    """見出しだけのブロックに続く一覧を読み、その次の箇条書きでは白丸を除く。"""
+
+    source = f"{heading}\n\n{circle}一般のお客様\n{circle} 学生\n\n{circle} 通常項目"
+    result = normalize_text(source, for_irodori=for_irodori, return_details=True)
+    assert result.analysis_text.endswith("。。マル一般のお客様。マル学生。。通常項目")
+    assert [
+        detail.normalized_text
+        for detail in result.details
+        if detail.original_text == circle
+    ] == ["マル", "マル", ""]
+
+
+@pytest.mark.parametrize("for_irodori", [False, True])
+def test_acceptance_markers_and_plain_bullets_are_distinct_across_a_blank_line(
+    for_irodori: bool,
+) -> None:
+    """判定のあるブロックの後では、通常の白丸箇条書きに戻る。"""
+
+    result = normalize_text(
+        "○ 一般\n× 不可\n\n○️一般のお客様\n◯︎ 通常項目",
+        for_irodori=for_irodori,
+        return_analysis_text=True,
+    )
+    assert result.analysis_text == "マル一般。バツ不可。。一般のお客様。通常項目"
+
+
+@pytest.mark.parametrize("for_irodori", [False, True])
+def test_particle_wave_dash_only_sends_the_current_sentence_to_mecab(
+    for_irodori: bool,
+) -> None:
+    """助詞の直前だけを解析し、文頭の「へ〜」は感動詞として読む。"""
+
+    repetitions = 32
+    with patch.object(
+        pyopenjtalk, "run_mecab", wraps=pyopenjtalk.run_mecab
+    ) as run_mecab:
+        result = normalize_text(
+            "あなたへ〜。へ〜。" * repetitions,
+            for_irodori=for_irodori,
+            return_analysis_text=True,
+        )
+    assert [call.args[0] for call in run_mecab.call_args_list] == [
+        "あなた"
+    ] * repetitions
+    assert (
+        result.analysis_text
+        == ("あなたへ…。へー。" if for_irodori else "あなたへ...。へー。") * repetitions
+    )
+    pronunciation = pyopenjtalk.g2p(result.analysis_text, kana=True)
+    assert pronunciation.count("アナタエ") == pronunciation.count("ヘー") == repetitions
+
+
+@pytest.mark.parametrize("for_irodori", [False, True])
+@pytest.mark.parametrize("depth", [3, 8])
+def test_generic_type_brackets_are_balanced_at_each_depth(
+    depth: int, for_irodori: bool
+) -> None:
+    """入れ子になったすべての型引数を括弧として解析に渡し、各山括弧を復元できる。"""
+
+    generic = "Map<String," + "List<" * (depth - 1) + "Integer" + ">" * depth
+    text = f"{generic}型と1<2<3を確認"
+    result = normalize_text(text, for_irodori=for_irodori, return_details=True)
+    separator = "、" if for_irodori else ","
+    reading = (
+        "マップ〈ストリング"
+        + separator
+        + "リスト〈" * (depth - 1)
+        + "インテジャー"
+        + "〉" * depth
+    )
+    assert result.analysis_text == f"{reading}型と1小なり2小なり3を確認"
+    assert result.text == (
+        result.analysis_text
+        if for_irodori
+        else result.analysis_text.replace("〈", "'").replace("〉", "'")
+    )
+    assert [detail.original_text for detail in result.details] == [
+        *(["<"] * depth),
+        *([">"] * depth),
+        "1<2<3",
+    ]
+    restored = result.text
+    for detail in reversed(result.details):
+        assert text[detail.original_start : detail.original_end] == detail.original_text
+        assert (
+            restored[detail.normalized_start : detail.normalized_end]
+            == detail.normalized_text
+        )
+        restored = (
+            restored[: detail.normalized_start]
+            + detail.original_text
+            + restored[detail.normalized_end :]
+        )
+    assert (
+        restored
+        == f"マップ<ストリング{separator}"
+        + "リスト<" * (depth - 1)
+        + "インテジャー"
+        + ">" * depth
+        + "型と1<2<3を確認"
+    )
+
+
+def test_middle_dot_enumeration_compares_sentence_once_and_preserves_context() -> None:
+    """長い中黒の列挙でも文単位の再解析は1回に抑え、文脈依存の語分割 (日当たり等) も保つ。"""
+
+    items = ["青森", "岩手", "宮城", "秋田", "山形", "福島", "茨城", "栃木"] * 4
+    text = "対象は" + "・".join(items) + "の各県です。"
+    with patch.object(
+        pyopenjtalk, "run_mecab_detailed", wraps=pyopenjtalk.run_mecab_detailed
+    ) as run_mecab_detailed:
+        normalized = normalize_text(text, for_irodori=True)
+
+    assert normalized == "対象は" + "、".join(items) + "の各県です。"
+    assert len(run_mecab_detailed.call_args_list) == 2
+
+    # 全文文脈で読点にすると「日当たり」が分割される文では中黒を保持する
+    hiatari = normalize_text(
+        "庭の広さと日当たり・水はけを確認します。", for_irodori=True
+    )
+    assert "日当たり・水はけ" in hiatari
+
+
 @pytest.mark.parametrize("sentence_end", ["。", ". "])
 def test_middle_dot_comparison_passes_one_sentence_to_mecab(sentence_end: str) -> None:
     """文が増えても、中黒1個の比較で MeCab に渡すテキストは一文分に収まる。"""
@@ -427,6 +556,8 @@ def test_subtraction_with_units_or_polynomial_variables(
         ("x² + x⁺¹", "エックスの2乗プラスエックスのプラス1乗"),
         ("x² + log(x)", "エックスの2乗プラスログ（x）"),
         ("x² + log（x）", "エックスの2乗プラスログ（x）"),
+        ("x² + 2log(x)", "エックスの2乗プラス2ログ（x）"),
+        ("x² + 2x(x+1)", "エックスの2乗プラス2エックス（xプラス1）"),
         ("x² - 2x(x+1)", "エックスの2乗マイナス2エックス（xプラス1）"),
         ("x² - x(x+1)", "エックスの2乗マイナスエックス（xプラス1）"),
         ("x² - x²(x+1)", "エックスの2乗マイナスエックスの2乗（xプラス1）"),
@@ -551,7 +682,8 @@ def test_normalizer_distinguishes_ellipsis_from_version_separator() -> None:
         ("所要時間は12:11", "所要時間は12分十一秒"),
         ("所要時間は12:11-12:15", "所要時間は12分十一秒から12分十五秒"),
         ("ラップは12:11-12:15", "ラップは12分十一秒から12分十五秒"),
-        ("記録は12:11", "記録は12分十一秒"),
+        ("自己記録は12:11", "自己記録は12分十一秒"),
+        ("入退室記録は12:11", "入退室記録は十二時11分"),
         ("12:11-12:15", "十二時11分から十二時15分"),
         ("16:9", "十六タイ九"),
         ("12:11", "十二時11分"),
@@ -638,16 +770,177 @@ def test_normalizer_distinguishes_context(
 
 
 @pytest.mark.parametrize("for_irodori", [False, True])
-def test_work_log_uses_clock_time_for_the_range(for_irodori: bool) -> None:
-    """勤務記録の開始時刻と終了時刻を時刻として読み、元の範囲を記録する。"""
+@pytest.mark.parametrize(
+    ("label", "source", "reading"),
+    [
+        ("勤務記録は", "09:00-17:00", "九時から十七時"),
+        ("会議記録は", "09:00-17:00", "九時から十七時"),
+        ("入退室記録は", "09:00-17:00", "九時から十七時"),
+        ("受付は", "9:00〜17:00", "九時から十七時"),
+        ("自己ベストの記録は", "1:02-1:05", "1分二秒から1分五秒"),
+        ("所要時間は", "45:00-50:00", "45分零秒から50分零秒"),
+        ("所要時間は", "1:20〜2:30", "1分二十秒から2分三十秒"),
+        ("所要時間は", "1:20～2:30", "1分二十秒から2分三十秒"),
+        ("所要時間は", "1:20から2:30", "1分二十秒から2分三十秒"),
+        ("所要時間は", "１：２０〜２：３０", "1分二十秒から2分三十秒"),
+        ("ラップは", "12:11〜12:15", "12分十一秒から12分十五秒"),
+        ("比率は", "16:10〜16:12", "十六タイ十から十六タイ十二"),
+    ],
+)
+def test_time_ranges_follow_the_label(
+    label: str, source: str, reading: str, for_irodori: bool
+) -> None:
+    """見出しで時刻と経過時間を読み分け、どちらも元の範囲を1区間にする。"""
+
+    text = f"{label}{source}です。"
+    result = normalize_text(text, for_irodori=for_irodori, return_details=True)
+    assert result.analysis_text == f"{label}{reading}です。"
+    assert result.text == f"{label}{reading}です" + ("。" if for_irodori else ".")
+    (detail,) = result.details
+    assert (
+        text[detail.original_start : detail.original_end]
+        == detail.original_text
+        == source
+    )
+    assert (
+        result.text[detail.normalized_start : detail.normalized_end]
+        == detail.normalized_text
+        == reading
+    )
+
+
+@pytest.mark.parametrize("for_irodori", [False, True])
+def test_unlabeled_time_range_still_uses_the_clock_hour_limit(
+    for_irodori: bool,
+) -> None:
+    """時刻の上限を超えた2項は、経過時間の見出しがなければ比の読みを保つ。"""
 
     result = normalize_text(
-        "勤務記録は09:00-17:00です。", for_irodori=for_irodori, return_details=True
+        "受付は45:00-50:00", for_irodori=for_irodori, return_details=True
     )
-    assert result.analysis_text == "勤務記録は九時から十七時です。"
+    assert result.text == result.analysis_text == "受付は四十五タイ零-五十タイ零"
+    assert [detail.original_text for detail in result.details] == ["45:00", "50:00"]
+
+
+@pytest.mark.parametrize("for_irodori", [False, True])
+@pytest.mark.parametrize(
+    ("label", "source", "reading"),
+    [
+        ("専有面積は", "20-30㎡", "20から30平方メートル"),
+        ("専有面積は", "20〜30㎡", "20から30平方メートル"),
+        ("専有面積は", "２０－３０㎡", "20から30平方メートル"),
+        ("容積は", "1-2㎥", "1から2立方メートル"),
+        ("重量は", "1/2〜3/4kg", "二ぶんの一から四ぶんの三キログラム"),
+        ("重量は", "1/2-3/4kg", "二ぶんの一から四ぶんの三キログラム"),
+        ("重量は", "1〜3/4kg", "1から四ぶんの三キログラム"),
+        ("電圧は", "5V〜12V", "5Vから12V"),
+        ("電圧は", "５Ｖ〜１２Ｖ", "5Vから12V"),
+        ("出力は", "5kW〜10kW", "5kWから10kW"),
+        ("抵抗は", "1kΩ～10kΩ", "1kΩから10kΩ"),
+        ("音量は", "60dB〜80dB", "60dBから80dB"),
+        ("静電容量は", "1F〜2 F", "1ファラドから2ファラド"),
+        ("静電容量は", "1 F〜2 F", "1ファラドから2ファラド"),
+        ("静電容量は", "1〜2 F", "1ファラドから2ファラド"),
+        ("静電容量は", "1 F-2F", "1ファラドから2ファラド"),
+        ("静電容量は", "１Ｆ〜２ Ｆ", "1ファラドから2ファラド"),
+        ("受付期間は", "7/10（金）〜7/12（日）", "7月10日金曜日から7月12日日曜日"),
+        ("受付期間は", "7/10(金)-7/12(日)", "7月10日金曜日から7月12日日曜日"),
+        (
+            "受付期間は",
+            "７／１０（金）〜７／１２（日）",
+            "7月10日金曜日から7月12日日曜日",
+        ),
+        ("受付期間は", "7/10（金）〜7/12", "7月10日金曜日から7月12日"),
+        ("受付期間は", "7/10〜7/12（日）", "7月10日から7月12日日曜日"),
+        ("受付期間は", "7/10（金）〜12日（日）", "7月10日金曜日から12日日曜日"),
+    ],
+)
+def test_unit_and_date_ranges_are_one_restorable_detail(
+    label: str, source: str, reading: str, for_irodori: bool
+) -> None:
+    """単位や曜日を伴う範囲を本文と同じ読みにし、範囲全体を原文へ戻せる1区間にする。"""
+
+    text = f"{label}{source}です。"
+    result = normalize_text(text, for_irodori=for_irodori, return_details=True)
+    assert result.analysis_text == f"{label}{reading}です。"
     (detail,) = result.details
-    assert detail.original_text == "09:00-17:00"
-    assert detail.normalized_text == "九時から十七時"
+    assert (
+        text[detail.original_start : detail.original_end]
+        == detail.original_text
+        == source
+    )
+    assert (
+        result.text[detail.normalized_start : detail.normalized_end]
+        == detail.normalized_text
+        == reading
+    )
+
+
+@pytest.mark.parametrize("for_irodori", [False, True])
+@pytest.mark.parametrize(
+    ("label", "label_reading"),
+    [
+        ("バージョンは", "バージョンは"),
+        ("バージョンが", "バージョンが"),
+        ("バージョン：", "バージョン,"),
+        ("バージョン", "バージョン"),
+    ],
+)
+def test_labeled_version_is_not_read_as_ipv4_address(
+    label: str, label_reading: str, for_irodori: bool
+) -> None:
+    """明示された版の見出しに続く4項の番号は、IPv4 アドレスの桁読みにせず版番号として読む。"""
+
+    reading = "一点三点四十二点四" if for_irodori else "1点3点42点4"
+    if for_irodori is True:
+        label_reading = label_reading.replace(",", "、")
+    assert (
+        normalize_text(f"{label}1.3.42.4", for_irodori=for_irodori)
+        == f"{label_reading}{reading}"
+    )
+
+
+@pytest.mark.parametrize("for_irodori", [False, True])
+@pytest.mark.parametrize("cross_mark", ["×", "✕", "✖", "✕\ufe0f"])
+def test_cross_mark_variants_share_acceptance_list_and_reading(
+    cross_mark: str, for_irodori: bool
+) -> None:
+    """バツの字形の違いにかかわらず、可否一覧の判定と「バツ」「かける」の読み分けを同じにする。"""
+
+    result = normalize_text(
+        f"説明会の出欠\n○ 田中\n{cross_mark} 山田",
+        for_irodori=for_irodori,
+        return_details=True,
+    )
+    assert result.analysis_text == "説明会の出欠。マル田中。バツ山田"
+    assert [
+        (detail.original_text, detail.normalized_text) for detail in result.details
+    ] == [
+        ("○", "マル"),
+        (cross_mark, "バツ"),
+    ]
+    assert (
+        normalize_text(f"きのこの山{cross_mark}タケノコの里", for_irodori=for_irodori)
+        == "きのこの山かけるタケノコの里"
+    )
+    assert normalize_text(f"3{cross_mark}4=12", for_irodori=for_irodori) == (
+        "3かける4イコール12"
+    )
+
+
+@pytest.mark.parametrize("for_irodori", [False, True])
+def test_record_labels_distinguish_clock_time_from_elapsed_time(
+    for_irodori: bool,
+) -> None:
+    """時刻を指す複合語と経過時間を指す「記録」を、単独のコロン表記でも読み分ける。"""
+
+    assert (
+        normalize_text("勤務記録は09:00", for_irodori=for_irodori) == "勤務記録は九時"
+    )
+    assert (
+        normalize_text("自己ベストの記録は1:02", for_irodori=for_irodori)
+        == "自己ベストの記録は1分二秒"
+    )
 
 
 @pytest.mark.parametrize(
@@ -657,6 +950,9 @@ def test_work_log_uses_clock_time_for_the_range(for_irodori: bool) -> None:
         ("+3.5%", "プラス3.5パーセント", "プラス三点五パーセント"),
         ("静電容量は0.5F", "静電容量は0.5ファラド", "静電容量は零点五ファラド"),
         ("受付は0.5F", "受付は0.5F", "受付は零点五F"),
+        ("受付は0.5 F", "受付は0.5F", "受付は零点五F"),
+        ("受付は5 F", "受付は5F", "受付は5F"),
+        ("受付は5F", "受付は5階", "受付は5階"),
     ],
 )
 def test_normalizer_preserves_decimal_value(
@@ -666,6 +962,42 @@ def test_normalizer_preserves_decimal_value(
 
     assert normalize_text(text) == expected
     assert normalize_text(text, for_irodori=True) == expected_irodori
+
+
+@pytest.mark.parametrize("for_irodori", [False, True])
+@pytest.mark.parametrize(
+    ("label", "unit", "reading", "irodori_reading"),
+    [
+        ("静電容量：", "0.5 F", "0.5ファラド", "零点五ファラド"),
+        ("静電容量は", "5 F", "5ファラド", "5ファラド"),
+    ],
+)
+def test_capacitance_unit_includes_the_space_before_f(
+    label: str, unit: str, reading: str, irodori_reading: str, for_irodori: bool
+) -> None:
+    """数値と F の間の空白を含む区間を戻せるようにする。"""
+
+    text = label + unit
+    result = normalize_text(text, for_irodori=for_irodori, return_details=True)
+    expected_reading = irodori_reading if for_irodori else reading
+    expected_label = label.replace("：", "、" if for_irodori else ",")
+    assert result.text == expected_label + expected_reading
+    assert result.analysis_text == label.replace("：", "、") + expected_reading
+    (detail,) = result.details
+    assert detail.category == "unit"
+    assert (
+        text[detail.original_start : detail.original_end]
+        == detail.original_text
+        == unit
+    )
+    assert (
+        result.text[detail.normalized_start : detail.normalized_end]
+        == detail.normalized_text
+        == expected_reading
+    )
+    pronunciation = pyopenjtalk.g2p(result.analysis_text, kana=True)
+    assert isinstance(pronunciation, str)
+    assert pronunciation.endswith("ゴファラド")
 
 
 @pytest.mark.parametrize(
@@ -900,7 +1232,6 @@ def test_normalizer_restores_complete_polynomial_and_monetary_amount(
         ("2e-3", "零点零零二"),
         ("5 m²", "5平方メートル"),
         ("5㎡", "5平方メートル"),
-        ("11/2", "11月2日"),
     ],
 )
 def test_polynomial_details_keep_the_prefix_before_a_separate_quantity(
@@ -928,11 +1259,23 @@ def test_polynomial_details_keep_the_prefix_before_a_separate_quantity(
 
 
 @pytest.mark.parametrize("for_irodori", [False, True])
-def test_polynomial_details_restore_an_unbroken_slash_date(for_irodori: bool) -> None:
-    """冪乗に続く分子だけを記録すると、スラッシュ以降の原表記が失われる。"""
+@pytest.mark.parametrize(
+    ("formula", "formula_reading", "date", "date_reading"),
+    [
+        ("x² + ", "エックスの2乗プラス", "1/2", "1月2日"),
+        ("x² - 2x + ", "エックスの2乗マイナス2エックスプラス", "11/2", "11月2日"),
+    ],
+)
+def test_polynomial_details_restore_an_unbroken_slash_date(
+    formula: str, formula_reading: str, date: str, date_reading: str, for_irodori: bool
+) -> None:
+    """多項式に続く日付の読みを保ち、スラッシュ以降を含む原表記を復元する。"""
 
-    result = normalize_text("x² + 1/2", for_irodori=for_irodori, return_details=True)
-    assert "1/2" in [detail.original_text for detail in result.details]
+    result = normalize_text(
+        formula + date, for_irodori=for_irodori, return_details=True
+    )
+    assert result.text == result.analysis_text == formula_reading + date_reading
+    assert [detail.original_text for detail in result.details] == [formula, date]
     restored = result.text
     for detail in reversed(result.details):
         restored = (
@@ -940,7 +1283,48 @@ def test_polynomial_details_restore_an_unbroken_slash_date(for_irodori: bool) ->
             + detail.original_text
             + restored[detail.normalized_end :]
         )
-    assert restored == "x²+1/2"
+    assert restored == formula + date
+
+
+@pytest.mark.parametrize("for_irodori", [False, True])
+@pytest.mark.parametrize(
+    ("prefix", "reading"),
+    [
+        ("x² - ", "エックスの2乗マイナス"),
+        ("x² - 2x - ", "エックスの2乗マイナス2エックスマイナス"),
+        ("x² + ", "エックスの2乗プラス"),
+        ("x² - 2x + ", "エックスの2乗マイナス2エックスプラス"),
+    ],
+)
+def test_polynomial_operator_preserves_the_fraction_as_a_separate_span(
+    prefix: str, reading: str, for_irodori: bool
+) -> None:
+    """分数の直前の加減算を読み、式と分数を別々に元の表記へ戻せるようにする。"""
+
+    source = prefix + "1/64"
+    result = normalize_text(source, for_irodori=for_irodori, return_details=True)
+    assert result.text == result.analysis_text == reading + "六十四ぶんの一"
+    polynomial, fraction = result.details
+    assert polynomial.original_text == prefix
+    assert fraction.original_text == "1/64"
+    assert fraction.category == "number"
+    assert polynomial.original_end == fraction.original_start
+    assert polynomial.normalized_end == fraction.normalized_start
+    restored = result.text
+    for detail in reversed(result.details):
+        assert (
+            source[detail.original_start : detail.original_end] == detail.original_text
+        )
+        assert (
+            restored[detail.normalized_start : detail.normalized_end]
+            == detail.normalized_text
+        )
+        restored = (
+            restored[: detail.normalized_start]
+            + detail.original_text
+            + restored[detail.normalized_end :]
+        )
+    assert restored == source
 
 
 @pytest.mark.parametrize("for_irodori", [False, True])
@@ -1081,3 +1465,29 @@ def test_normalizer_keeps_municipality_heading_space_for_analysis(
     assert result.text == normal_text
     assert result.analysis_text == text
     assert normalize_text(text, for_irodori=True) == text
+
+
+def test_acceptance_list_ignores_prose_containing_kahi() -> None:
+    """本文中に「可否」が含まれるだけの行は除外しつつ、一覧見出し・CRLF・競技記録・引用URLを正しく扱う。"""
+
+    assert "マル案内" not in normalize_text(
+        "○ 案内\n可否は後日連絡します。", for_irodori=True
+    )
+    assert "マルペット同伴" in normalize_text(
+        "利用可否一覧\n○ ペット同伴\n○ 写真撮影", for_irodori=True
+    )
+    assert "マル鉛筆" in normalize_text("使用可否\r\n○ 鉛筆", for_irodori=True)
+    assert (
+        normalize_text("世界記録は1:02です。", for_irodori=True)
+        == "世界記録は1分二秒です。"
+    )
+    assert (
+        normalize_text("大会記録は1:02でした。", for_irodori=True)
+        == "大会記録は1分二秒でした。"
+    )
+    quoted_url = normalize_text(
+        "'See https://example.com' と表示されます。",
+        for_irodori=True,
+        return_details=True,
+    )
+    assert [d.original_text for d in quoted_url.details] == ["https://example.com"]
