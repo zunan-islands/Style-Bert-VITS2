@@ -1701,8 +1701,7 @@ def test_normalize_text_kanji_decimal_point_excludes_item_numbers_and_spaced_era
             "バージョン四点ゼロ点六が公開",
         ),
         ("6.2.1　創造性の奨励", "6点2点1,創造性の奨励", "六点二点一、創造性の奨励"),
-        # IP アドレスや先頭が0の項を含む識別子、小数は「点」でつながない
-        ("192.168.0.1", "192.168.0.1", "192。168。0。1"),
+        # 先頭が0の項を含む識別子や小数は節番号と区別する
         ("1.02.003", "1.02.003", "1。02。003"),
         ("3.14", "3.14", "三点一四"),
         # 数の前の「Ver.」「ver」は、英語の「バー」ではなく「バージョン」と読む
@@ -1730,6 +1729,86 @@ def test_normalize_text_dotted_version_numbers(
 
     assert normalize_text(text) == expected
     assert normalize_text(text, for_irodori=True) == expected_irodori
+
+
+@pytest.mark.parametrize("for_irodori", [False, True])
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("192.168.0.1", "イチキューニードットイチロクハチドットゼロドットイチ"),
+        ("1.1.1.1", "イチドットイチドットイチドットイチ"),
+        (
+            "１９２．１６８．１．１０：８０８８",
+            "イチキューニードットイチロクハチドットイチドットイチゼロポートハチゼロハチハチ",
+        ),
+        (
+            "192.168.1.10/24",
+            "イチキューニードットイチロクハチドットイチドットイチゼロスラッシュ二十四",
+        ),
+        ("2025.4.1", "2025年4月1日"),
+        ("25.04.01", "2025年4月1日"),
+        ("認証コードは777777", "認証コードはナナナナナナナナナナナナ"),
+        (
+            "認証コードは２０２５０４０１",
+            "認証コードはニーゼロニーゴーゼロヨンゼロイチ",
+        ),
+        ("合計777777個", "合計777777個"),
+    ],
+)
+def test_normalize_numeric_identifiers_before_general_numbers(
+    text: str, expected: str, for_irodori: bool
+) -> None:
+    result = normalize_text(
+        text, for_irodori=for_irodori, return_details=True, return_analysis_text=True
+    )
+    assert result.text == expected
+    assert result.analysis_text == expected
+    for detail in result.details:
+        assert text[detail.original_start : detail.original_end] == detail.original_text
+        assert (
+            expected[detail.normalized_start : detail.normalized_end]
+            == detail.normalized_text
+        )
+
+
+def test_normalize_ipv4_url_reads_port_and_keeps_numeric_path() -> None:
+    assert normalize_text("http://192.168.1.10:8088/24", for_irodori=True) == (
+        "エイチティーティーピー、イチキューニードットイチロクハチドットイチドットイチゼロ"
+        "ポートハチゼロハチハチ、スラッシュ、24"
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "expected", "expected_irodori"),
+    [
+        ("2.5", "2.5", "二ー点五"),
+        ("02.5", "02.5", "二ー点五"),
+        ("2.5.0", "2点5点0", "二点五点ゼロ"),
+        ("v12.2.3", "ブイ12点2点3", "ブイ十二点二点三"),
+        ("バージョン12.2.3", "バージョン12点2点3", "バージョン十二点二点三"),
+    ],
+)
+def test_normalize_decimal_and_dotted_version_keep_distinct_readings(
+    text: str, expected: str, expected_irodori: str
+) -> None:
+    assert normalize_text(text) == expected
+    assert normalize_text(text, for_irodori=True) == expected_irodori
+
+
+@pytest.mark.parametrize("wave_dash", ["〜", "～", "~"])
+@pytest.mark.parametrize("suffix", ["で買う", "のプラン", "です"])
+def test_normalize_open_ended_price_before_particle(
+    wave_dash: str, suffix: str
+) -> None:
+    for is_irodori in (False, True):
+        assert (
+            normalize_text(f"500円{wave_dash}{suffix}", for_irodori=is_irodori)
+            == f"500円から{suffix}"
+        )
+        assert (
+            normalize_text(f"あ{wave_dash}{suffix}", for_irodori=is_irodori)
+            == f"あー{suffix}"
+        )
 
 
 def test_normalize_text_circle_to_maru() -> None:
@@ -2938,7 +3017,7 @@ def test_normalize_text_time():
     # 秒以下の単位
     assert normalize_text("10時20分30.5秒") == "十時20分30.5秒"
     # 異常な時刻
-    assert normalize_text("24:60") == "二十四時六十"  # 存在しない分
+    assert normalize_text("24:60") == "二十四タイ六十"  # 分の値域を外れる2項は比
     assert normalize_text("00:00:60") == "零時零分六十"  # 存在しない秒
     # 27時台までは許容
     assert normalize_text("27:59:00") == "二十七時59分零秒"
@@ -5190,26 +5269,26 @@ def test_reciprocal_compound_unit_rejects_other_exponents() -> None:
 @pytest.mark.parametrize(
     ("text", "expected", "expected_irodori"),
     [
-        ("（≧∇≦）", "''", "（）"),
-        ("(≧∇≦)", "''", "（）"),
-        ("（≧▽≦）", "''", "（）"),
-        ("（≧ω≦）プッ！！", "''プッ!!", "（）プッ！！"),
-        ("（≧△≦）", "''", "（）"),
-        ("（≧_≦）", "''", "（）"),
-        ("（ ≧ ∇ ≦ ）", "''", "（）"),
-        ("(≥▽≤)", "''", "（）"),
-        ("（＞▽＜）", "''", "（）"),
-        ("嬉しい（≧∇≦）です", "嬉しい''です", "嬉しい（）です"),
-        ("でしたぁ♪ヾ（≧▽≦）ノ", "でしたぁ''", "でしたぁ（）"),
-        ("ヾ(≧ω≦)ﾉ", "''", "（）"),
-        ("1（≧∇≦）2", "1''2", "1（）2"),
+        ("（≧∇≦）", "", ""),
+        ("(≧∇≦)", "", ""),
+        ("（≧▽≦）", "", ""),
+        ("（≧ω≦）プッ！！", "プッ!!", "プッ！！"),
+        ("（≧△≦）", "", ""),
+        ("（≧_≦）", "", ""),
+        ("（ ≧ ∇ ≦ ）", "", ""),
+        ("(≥▽≤)", "", ""),
+        ("（＞▽＜）", "", ""),
+        ("嬉しい（≧∇≦）です", "嬉しいです", "嬉しいです"),
+        ("でしたぁ♪ヾ（≧▽≦）ノ", "でしたぁ", "でしたぁ"),
+        ("ヾ(≧ω≦)ﾉ", "", ""),
+        ("1（≧∇≦）2", "1,2", "1、2"),
     ],
 )
 def test_normalize_text_kaomoji(
     text: str, expected: str, expected_irodori: str, for_irodori: bool
 ) -> None:
     """
-    括弧に囲まれた顔文字の構成要素（目・口・手など）が除去され、括弧がポーズ表現として維持された上で前後の語句が正規化されることを確認する。
+    顔文字全体を除去し、前後が数字の場合は数の境界を読点で維持することを確認する。
     """
 
     assert normalize_text(text, for_irodori=for_irodori) == (
@@ -5266,18 +5345,18 @@ def test_normalize_text_kaomoji_non_targets(
     [
         (
             "嬉しい(>_<)ノートを買った",
-            "嬉しい''ノートを買った",
-            "嬉しい（）ノートを買った",
+            "嬉しいノートを買った",
+            "嬉しいノートを買った",
         ),
-        ("(>_<)ノイズ", "''ノイズ", "（）ノイズ"),
-        ("(>_<)ノンストップ", "''ノンストップ", "（）ノンストップ"),
-        ("(>_<)ﾉｰﾄ", "''ノート", "（）ノート"),
-        ("（≧∇≦）ノート", "''ノート", "（）ノート"),
-        ("ヾ(≧ω≦)ﾉｲｽﾞ", "''ノイズ", "（）ノイズ"),
-        ("(>_<)ノ", "''", "（）"),
-        ("(>_<)ﾉ", "''", "（）"),
-        ("(>_<)ノ。", "''.", "（）。"),
-        ("(>_<)ノ ありがとう", "''ありがとう", "（）ありがとう"),
+        ("(>_<)ノイズ", "ノイズ", "ノイズ"),
+        ("(>_<)ノンストップ", "ノンストップ", "ノンストップ"),
+        ("(>_<)ﾉｰﾄ", "ノート", "ノート"),
+        ("（≧∇≦）ノート", "ノート", "ノート"),
+        ("ヾ(≧ω≦)ﾉｲｽﾞ", "ノイズ", "ノイズ"),
+        ("(>_<)ノ", "", ""),
+        ("(>_<)ﾉ", "", ""),
+        ("(>_<)ノ。", ".", "。"),
+        ("(>_<)ノ ありがとう", "ありがとう", "ありがとう"),
     ],
 )
 def test_normalize_text_kaomoji_keeps_following_katakana_words(
@@ -6043,11 +6122,11 @@ def test_normalize_text_black_and_white_circled_numbers(
     [
         ("❶", "1"),
         ("①", "1"),
-        ("❶❷❸❹❺❻❼❽❾❿", "12345678910"),
-        ("⓫⓬⓭⓮⓯⓰⓱⓲⓳⓴", "11121314151617181920"),
-        ("➊➋➌➍➎➏➐➑➒➓", "12345678910"),
-        ("①②③④⑤⑥⑦⑧⑨⑩", "12345678910"),
-        ("➀➁➂➃➄➅➆➇➈➉", "12345678910"),
+        ("❶❷❸❹❺❻❼❽❾❿", "1,2,3,4,5,6,7,8,9,10"),
+        ("⓫⓬⓭⓮⓯⓰⓱⓲⓳⓴", "11,12,13,14,15,16,17,18,19,20"),
+        ("➊➋➌➍➎➏➐➑➒➓", "1,2,3,4,5,6,7,8,9,10"),
+        ("①②③④⑤⑥⑦⑧⑨⑩", "1,2,3,4,5,6,7,8,9,10"),
+        ("➀➁➂➃➄➅➆➇➈➉", "1,2,3,4,5,6,7,8,9,10"),
         ("①1回", "1,1回"),
         ("12③", "12,3"),
         # 丸数字の直後の漢字やカタカナの語は、数に付く助数詞ではなく項目の中身なので、読点で区切る
@@ -6060,11 +6139,11 @@ def test_normalize_text_black_and_white_circled_numbers(
         ("②と③を加えて", "2と3を加えて"),
     ],
 )
-def test_normalize_text_circled_number_non_targets(
+def test_normalize_text_circled_number_boundaries(
     text: str, expected: str, for_irodori: bool
 ) -> None:
     """
-    同種の丸数字が連続する場合や、数字に隣接する読点の区切り方が意図通りに保持されることを確認する。
+    同種の丸数字が連続する場合も、各番号の境界が維持されることを確認する。
     「②薬」のように丸数字の直後に漢字やカタカナの語が続くと、コアが「2薬」を数と助数詞の「ニヤク」と読むので、読点で区切る。
     """
 
@@ -6079,13 +6158,13 @@ def test_normalize_text_enclosed_characters():
     """
 
     # 丸付き数字
-    assert normalize_text("①②③④⑤⑥⑦⑧⑨⑩") == "12345678910"
-    assert normalize_text("⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳") == "11121314151617181920"
+    assert normalize_text("①②③④⑤⑥⑦⑧⑨⑩") == "1,2,3,4,5,6,7,8,9,10"
+    assert normalize_text("⑪⑫⑬⑭⑮⑯⑰⑱⑲⑳") == "11,12,13,14,15,16,17,18,19,20"
     # NFKC で展開されない装飾付き数字も、通常の丸付き数字と同じ数値へ変換する
-    assert normalize_text("❶❷❸❹❺❻❼❽❾❿") == "12345678910"
-    assert normalize_text("⓫⓬⓭⓮⓯⓰⓱⓲⓳⓴") == "11121314151617181920"
-    assert normalize_text("➀➁➂➃➄➅➆➇➈➉") == "12345678910"
-    assert normalize_text("➊➋➌➍➎➏➐➑➒➓") == "12345678910"
+    assert normalize_text("❶❷❸❹❺❻❼❽❾❿") == "1,2,3,4,5,6,7,8,9,10"
+    assert normalize_text("⓫⓬⓭⓮⓯⓰⓱⓲⓳⓴") == "11,12,13,14,15,16,17,18,19,20"
+    assert normalize_text("➀➁➂➃➄➅➆➇➈➉") == "1,2,3,4,5,6,7,8,9,10"
+    assert normalize_text("➊➋➌➍➎➏➐➑➒➓") == "1,2,3,4,5,6,7,8,9,10"
     # 英単語直後の装飾付き数字を Python の int() へ直接渡さず、先に ASCII 数字へ直す
     assert normalize_text("Chapter❻", for_irodori=True) == "チャプターシックス"
     assert normalize_text("❻今後の課題", for_irodori=True) == "6、今後の課題"
@@ -6133,7 +6212,6 @@ def test_normalize_text_enclosed_characters():
         ("６．３．１．　組織", "6点3点1.,組織", "六点三点一。、組織"),
         # 3桁以上の項や先頭のゼロを含む番号は、整数に読み替えず区切りを保つ
         ("バージョン1.02.003", "バージョン1.02.003", "バージョン1。02。003"),
-        ("192.168.0.1", "192.168.0.1", "192。168。0。1"),
         # 丸数字の直後の数字と合わせて「11回」のように1つの数にしない
         ("①１回の額", "1,1回の額", "1、1回の額"),
         ("②５ｍｍごとに", "2,5ミリメートルごとに", "2、5ミリメートルごとに"),
@@ -6839,7 +6917,7 @@ def test_normalize_text_edge_cases():
     # 極端に長い英単語
     assert (
         normalize_text("supercalifragilisticexpialidocious")
-        == "スーパーカリフラジリー"  # e2k ライブラリによる自動推定結果
+        == "スーパーカリフラジリスティックエクスピアリドウシャス"
     )
     # 特殊な文字の組み合わせ
     assert normalize_text("㊊㊋㊌㊍㊎㊏㊐") == "月火水木金土日"  # 曜日の丸文字

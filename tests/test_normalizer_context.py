@@ -1,0 +1,240 @@
+"""数や英数字の表記を、前後の文脈と境界に沿って読むための回帰テスト。"""
+
+import pyopenjtalk
+import pytest
+
+from style_bert_vits2.nlp.japanese.normalizer import normalize_text
+
+
+@pytest.mark.parametrize("for_irodori", [False, True])
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("10mg〜20mg", "10ミリグラムから20ミリグラム"),
+        ("1m〜2mm", "1メートルから2ミリメートル"),
+        ("31hPa〜40Mbps", "31ヘクトパスカルから40メガビーピーエス"),
+        ("10Mbps〜20Gbit", "10メガビーピーエスから20ギガビット"),
+        ("10mm²/s〜20m³/h", "10平方ミリメートル毎秒から20立方メートル毎時"),
+        ("2㎧〜3㎧", "2メートル毎秒から3メートル毎秒"),
+        ("3mHzと3MHz", "3ミリヘルツと3メガヘルツ"),
+        ("三mHzと三MHz", "三ミリヘルツと三メガヘルツ"),
+        ("三Mbと三MB", "三メガビットと三メガバイト"),
+        ("何mと何Pa", "何メートルと何パスカル"),
+        ("9mPaと9MPa", "9ミリパスカルと9メガパスカル"),
+        ("5mm²/sと5mm²/kg", "5平方ミリメートル毎秒と5平方ミリメートル毎キログラム"),
+        ("2m³/hと2m³", "2立方メートル毎時と2立方メートル"),
+        ("5mm^2/sと10^2", "5平方ミリメートル毎秒と10の2乗"),
+        ("5㎧と5㎨", "5メートル毎秒と5メートル毎秒毎秒"),
+        ("100g/㎥", "100g/m3"),
+        ("-1e-4", "マイナス零点零零零一"),
+        ("−1E−4", "マイナス零点零零零一"),
+        ("-$100と¥-100", "マイナス100ドルとマイナス100円"),
+        ("-$100〜¥-200", "マイナス100ドルからマイナス200円"),
+        ("-￥1e-4", "マイナス零点零零零一円"),
+        ("-3〜-1度", "マイナス3からマイナス1度"),
+        ("-10℃と68℉", "マイナス10度と68度"),
+        ("電気容量は5F", "電気容量は5ファラド"),
+        ("受付は5F", "受付は5階"),
+        ("映像は1080p60で出力", "映像は1080ピー60で出力"),
+        ("資料は40pをご覧ください", "資料は40ページをご覧ください"),
+        ("荷物は100tです", "荷物は100トンです"),
+        ("売上は20260401円", "売上は20260401円"),
+        ("¥20260401", "20260401円"),
+        ("20260401", "2026年4月1日"),
+        ("成功率は2/3", "成功率は三ぶんの二"),
+        ("1/2kg", "二ぶんの一キログラム"),
+        ("1/2", "1月2日"),
+        ("2/3", "2月3日"),
+        ("公開日は2/3", "公開日は2月3日"),
+        ("公開日は2/29", "公開日は2月29日"),
+        ("12/24-25", "12月24日から25日"),
+        ("4/28-5/3", "4月28日から5月3日"),
+        ("2024/2/28-29", "2024年2月28日から29日"),
+        ("99/2/30", "二ぶんの九十九/30"),
+        ("R8.4.123", "アール8点4点123"),
+        ("R8.4.12", "令和8年4月12日"),
+        ("画面の比率は16:10", "画面の比率は十六タイ十"),
+        ("配合比10:90", "配合比十タイ九十"),
+        ("スコアは12:11", "スコアは十二タイ十一"),
+        ("試合結果3-1", "試合結果三タイ一"),
+        ("所要時間は12:11", "所要時間は12分十一秒"),
+        ("16:9", "十六タイ九"),
+        ("12:11", "十二時11分"),
+        ("東京都千代田区1-2-3", "東京都千代田区1の2の3"),
+        ("A>BとA<B", "エー大なりビーとエー小なりビー"),
+        ("1<=2", "1小なりイコール2"),
+        ("A!=B", "エーノットイコールビー"),
+        ("1<2<3", "1小なり2小なり3"),
+        ("10⁶", "10の6乗"),
+        ("x⁻²", "エックスのマイナス2乗"),
+        ("10⁶<10⁷", "10の6乗小なり10の7乗"),
+        ("<a>タグ", "aタグ"),
+        ("選択肢①②③", "選択肢1,2,3"),
+        ("100、200、300ページを読む", "100,200,300ページを読む"),
+        ("1,234,567本", "1234567本"),
+        ("参加者は1、000名", "参加者は1000名"),
+        ("PS5-Pro", "ピーエスファイブプロ"),
+        ("iPhone7-Plus", "アイフォンセブンプラス"),
+        ("USB3-C", "ユーエスビースリーシー"),
+        ("OneDriveとDropbox", "ワンドライブとドロップボックス"),
+        ("Dr. Brown", "ドクターブラウン"),
+        ("20260401@example.jp", "20260401,アットマーク,イグザンプルドットジェイピー"),
+        (
+            "https://example.jp/a%20b",
+            "エイチティーティーピーエス,イグザンプルドットジェイピー,スラッシュ,エーパーセント20ビー",
+        ),
+        (r"C:\2026\04", "シーコロンバックスラッシュ2026バックスラッシュ04"),
+        (
+            "www.example.com",
+            "ダブリューダブリューダブリュードット,イグザンプルドットコム",
+        ),
+        (r"\500", "500円"),
+        ("笑ったwww", "笑ったワラワラ"),
+        ("GPU2台とGPU 2 台", "ジーピーユー2台とジーピーユー2台"),
+        ("USB 3本とAPI 3件", "ユーエスビー3本とエーピーアイ3件"),
+        ("3個所と3箇所", "3箇所と3箇所"),
+        ("一勝〇敗", "一勝ゼロ敗"),
+        ("十回中〇回", "十回中ゼロ回"),
+        ("試合は一対〇", "試合は一タイゼロ"),
+        ("試合は〇対一", "試合はゼロタイ一"),
+        ("〇〇電鉄", "マルマル電鉄"),
+        ("getURLValue", "ゲットユーアールエルバリュー"),
+        (
+            "XMLHttpRequestHandler",
+            "エックスエムエルエイチティーティーピーリクエストハンドラー",
+        ),
+        ("cameracameracameracameracamera", "カメラカメラカメラカメラカメラ"),
+        ("ＰＳＯ２の世界観", "プソツーの世界観"),
+        ("Ｂ＇Ｔ雷童", "B'T雷童"),
+        ("ＴＯＧ２重戦車", "トグツー重戦車"),
+        (
+            "NaOHとKOHとNaHCO3",
+            "エヌエーオーエイチとケーオーエイチとエヌエーエイチシーオースリー",
+        ),
+        ("CaCO3", "シーエーシーオースリー"),
+        ("化学式はFeO", "化学式はエフイーオー"),
+        ("CO2とH₂O", "シーオーツーとエイチツーオー"),
+        ("TōkyōとŌsaka", "トーキョーとオーサカ"),
+        ("To\u0304kyo\u0304とは\u3099とﾊﾟ", "トーキョーとばとパ"),
+        ("A-BとA.B", "エーハイフンビーとエードットビー"),
+        (
+            "read_jsonとread.json",
+            "リードアンダーバージェイソンとリードドットジェイソン",
+        ),
+        ("#123456", "シャープイチニーサンヨンゴーロク"),
+        ("色コードは#09a2BB", "色コードはシャープゼロキューエーニービービー"),
+        ("#ハッシュタグと#03", "ハッシュタグとナンバー03"),
+        ("今日は☀️で明日は☔️です", "今日は晴れで明日は雨です"),
+        ("コーヒー123円とチケット123枚", "コーヒー123円とチケット123枚"),
+        ("ホテル303号室", "ホテル'303号室"),
+        ("いいね(≧▽≦)ノ", "いいね"),
+    ],
+)
+def test_normalizer_distinguishes_context(
+    text: str, expected: str, for_irodori: bool
+) -> None:
+    """数量・日時・識別子を読み分け、類似表記にも元の意味に合う読みを残す。"""
+
+    assert normalize_text(text, for_irodori=for_irodori) == (
+        expected.replace(",", "、") if for_irodori is True else expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "expected", "expected_irodori"),
+    [
+        ("Python 3.14t", "パイソン3.14ティー", "パイソン三点一四ティー"),
+        ("+3.5%", "プラス3.5パーセント", "プラス三点五パーセント"),
+    ],
+)
+def test_normalizer_preserves_decimal_value(
+    text: str, expected: str, expected_irodori: str
+) -> None:
+    """符号や版の接尾辞を読みながら、元の小数部の桁を維持する。"""
+
+    assert normalize_text(text) == expected
+    assert normalize_text(text, for_irodori=True) == expected_irodori
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("10mg〜20mg", "ジューミリグラムカラニジューミリグラム"),
+        ("3mHzと3MHz", "サンミリヘルツトサンメガヘルツ"),
+        ("三Mb", "サンメガビット"),
+        ("5mm²/s", "ゴヘーホーミリメートルマイビョー"),
+        ("-$100", "マイナスヒャクドル"),
+        ("電気容量は5F", "デンキヨーリョーワゴファラド"),
+        ("1/2kg", "ニブンノイチキログラム"),
+        ("公開日は2/3", "コーカイビワニガツミッカ"),
+        ("4/28-5/3", "シガツニジューハチニチカラゴガツミッカ"),
+        ("試合結果3-1", "シアイケッカサンタイイチ"),
+        ("1<=2", "イチショーナリイコールニ"),
+        ("選択肢①②③", "センタクシイチ、ニ、サン"),
+        ("USB3-C", "ユーエスビースリーシー"),
+        ("GPU2台", "ジーピーユーニダイ"),
+        ("USB 3本", "ユーエスビーサンボン"),
+        ("3個所", "サンカショ"),
+        ("一勝〇敗", "イッショーゼロハイ"),
+        ("NaOH", "エヌエーオーエイチ"),
+        ("コーヒー123円", "コーヒーヒャクニジューサンエン"),
+        ("いいね(≧▽≦)ノ", "イイネ"),
+    ],
+)
+def test_normalizer_context_reaches_default_dictionary_pronunciation(
+    text: str, expected: str
+) -> None:
+    """正規化で決定した境界や単位が pyopenjtalk-plus の発音に届くことを確認する。"""
+
+    normalized = normalize_text(text, return_analysis_text=True)
+    assert pyopenjtalk.g2p(normalized.analysis_text, kana=True) == expected
+
+
+@pytest.mark.parametrize("for_irodori", [False, True])
+def test_normalizer_context_details_restore_source(for_irodori: bool) -> None:
+    """複数の置換を含む文章から、元の順序と位置で元の表記を復元する。"""
+
+    source = "10⁶とA>Bと①②とOneDriveと10⁶と1/2kgと色コードは#09a2BB"
+    result = normalize_text(source, for_irodori=for_irodori, return_details=True)
+    assert [detail.original_text for detail in result.details] == [
+        "10⁶",
+        "A>B",
+        "①②",
+        "OneDrive",
+        "10⁶",
+        "1/2kg",
+        "#09a2BB",
+    ]
+    restored = result.text
+    for detail in reversed(result.details):
+        assert (
+            source[detail.original_start : detail.original_end] == detail.original_text
+        )
+        assert (
+            restored[detail.normalized_start : detail.normalized_end]
+            == detail.normalized_text
+        )
+        restored = (
+            restored[: detail.normalized_start]
+            + detail.original_text
+            + restored[detail.normalized_end :]
+        )
+    assert restored == source
+
+
+@pytest.mark.parametrize(
+    ("text", "normal_text"),
+    [
+        ("徳島県勝浦町　運動会で", "徳島県勝浦町運動会で"),
+        ("熊本県氷川町　", "熊本県氷川町"),
+    ],
+)
+def test_normalizer_keeps_municipality_heading_space_for_analysis(
+    text: str, normal_text: str
+) -> None:
+    """見出しの町村名に続く空白を構文解析へ渡し、SBV2 の文字種制約も保つ。"""
+
+    result = normalize_text(text, return_analysis_text=True)
+    assert result.text == normal_text
+    assert result.analysis_text == text
+    assert normalize_text(text, for_irodori=True) == text

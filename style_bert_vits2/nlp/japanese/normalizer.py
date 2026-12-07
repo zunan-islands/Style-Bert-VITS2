@@ -46,7 +46,11 @@ class NormalizationResult(BaseModel):
 
 # C2K / NGram の初期化
 # NGram は英単語として読ませるか、アルファベット読みするべきかを判定するモデル
-__characters_to_katakana = C2K()
+# C2K の最大出力長 (未登録の長い英単語は復号途中で切れるため、入力側の上限と合わせて分割判定に使う)
+__C2K_MAX_LENGTH = 64
+# 辞書にない英単語を一度に C2K へ渡す最大文字数 (超える場合は辞書最長一致または等分で分割する)
+__C2K_UNREGISTERED_INPUT_LIMIT = 16
+__characters_to_katakana = C2K(max_len=__C2K_MAX_LENGTH)
 __english_word_ngram = NGram()
 
 
@@ -132,6 +136,28 @@ __KAOMOJI_PATTERN = re.compile(
     r"[ヾヽ]?([（(])[ \t\u3000]*[≧≥>＞][ \t\u3000]*[∇▽△ω_]"
     r"[ \t\u3000]*[≦≤<＜][ \t\u3000]*([）)])(?:[ノﾉ](?![ァ-ヶーｦ-ﾟ]))?"
 )
+# 項目番号や連番に使われる丸囲み数字の文字範囲 (①〜⑳・⓪・⓫〜⓴・⓵〜⓾・❶〜❿・➀〜➉・➊〜➓・㉑〜㊿)
+__CIRCLED_NUMBER_CHARACTERS = r"①-⑳⓪⓫-⓴⓵-⓾❶-❿➀-➉➊-➓㉑-㉟㊱-㊿"
+# 連続する丸囲み数字の並びを詳細区間の候補として検出するパターン
+__CIRCLED_NUMBER_RUN_PATTERN = re.compile(rf"[{__CIRCLED_NUMBER_CHARACTERS}]+")
+# ローマ字の長音記号付き母音 (ā/ī/ū/ē/ō 等) を ASCII 母音へ変換するテーブル
+## マクロンが残ると非 ASCII 文字として英単語変換から漏れるため、事前に ASCII へそろえる
+__MACRON_VOWEL_TABLE = str.maketrans("āīūēōĀĪŪĒŌ", "aiueoAIUEO")
+# 上付き数字と上付き符号 (⁰〜⁹・⁺・⁻) を通常の ASCII 数字・符号へ変換するテーブル
+__SUPERSCRIPT_DIGIT_TABLE = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻", "0123456789+-")
+# 天気を表す語の直後にある太陽・傘の絵文字 (「今日の天気☀」「明日の予報:☔」) を検出し、「晴れ」「雨」と読む
+__WEATHER_EMOJI_PATTERN = re.compile(
+    r"(?P<context>(?:今日|明日|明後日|今夜|午前|午後|天気|予報)(?:の天気|の予報)?(?:は|が|[:：])?[ \t\u3000]*)"
+    r"(?P<emoji>[☀☔])[\ufe0e\ufe0f]?"
+)
+# 16進6桁のカラーコード (「#FF00AA」など) を検出するパターン
+__COLOR_CODE_PATTERN = re.compile(r"(?<![A-Za-z0-9_])#[A-Fa-f0-9]{6}(?![A-Za-z0-9_])")
+# カラーコードの直前に付く見出し (「カラーコードは」「RGB:」「HEX=」など) を判定するパターン
+## 単独行以外の6桁 16進表記はハッシュタグや番号と区別するため、この見出しが前にある場合だけ桁読みする
+__COLOR_CODE_CONTEXT = re.compile(
+    r"(?:カラーコード|色コード|色|RGB|HEX)(?:は|が|を|[:：=])?[ \t\u3000]*$",
+    re.IGNORECASE,
+)
 # 月・日・時・分・秒のゼロ埋めを検出する
 ## 「0.01秒」の小数点の後の「01」はゼロ埋めではないので除く
 __DATE_ZERO_PADDING_PATTERN = re.compile(r"(?<![\d.])0(\d)(?=月|日|時|分|秒)")
@@ -150,11 +176,27 @@ __WEEKDAY_PATTERN = re.compile(
     r")"  # 日付部分をキャプチャ終了
     r"\s*[（(]([月火水木金土日])[)）]"  # 全角/半角括弧で囲まれた曜日漢字
 )
-# ホストの直後がパス無しのクエリ・フラグメントでも、符号化を含めて URL 全体を1区間にする
+# ポートやパス無しのクエリ・フラグメントも含め、URL 全体を1区間にする
 __URL_PATTERN = re.compile(
-    r"https?://[-a-zA-Z0-9.]+(?:[/?#][-a-zA-Z0-9._~:/?#\[\]@!$&\'()*+,;=%]*)?"
+    r"(?<![a-zA-Z0-9])(?:(?i:https?://)(?P<authority>[-a-zA-Z0-9.]+(?::[0-9]{1,5}(?![0-9]))?)"
+    r"|(?i:www\.)(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,})"
+    r"(?:[/?#][-a-zA-Z0-9._~:/?#\[\]@!$&\'()*+,;=%]*)?"
 )
+# メールアドレスを検出するパターン
 __EMAIL_PATTERN = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
+# ドライブ文字付きパス (「C:\Users\...」) と UNC パス (「\\server\share\...」) を検出するパターン
+## 日本語のファイル名末尾は拡張子または文境界までで止め、後続の日本語本文を巻き込まないようにする
+__WINDOWS_PATH_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9])(?:[A-Za-z]:\\(?:[A-Za-z0-9_.-]+\\?)*"
+    r"|\\\\[A-Za-z0-9_.-]+\\[A-Za-z0-9_.-]+(?:\\[A-Za-z0-9_.-]+)*\\?)"
+)
+# URL・メールアドレス・ファイルパスを出現順にまとめて検出する統合パターン
+__ADDRESS_LITERAL_PATTERN = re.compile(
+    rf"(?P<url>{__URL_PATTERN.pattern})|(?P<email>{__EMAIL_PATTERN.pattern})"
+    rf"|(?P<path>{__WINDOWS_PATH_PATTERN.pattern})"
+)
+# URL・メールアドレス・ファイルパスの読みを後段の数量・日付・記号処理から保護するための仮置き文字
+__ADDRESS_LITERAL_PLACEHOLDER = "\ue003"
 # 数字が続く「No.」は番号の略記として読む
 ## 数字の後に英字が続く「No.40p」などは、通し番号として通常の読みを保つ
 ## 前後に英単語がある英文では、否定語の「no.」として表記を残す
@@ -168,12 +210,6 @@ __NUMBER_LABEL_PATTERN = re.compile(
 __WORD_CHAR_PATTERN = re.compile(r"[A-Za-z0-9\u3040-\u30FF\u4E00-\u9FFF]")
 # 候補記号と空白のみで構成される3文字以上の塊を粗抽出
 __BLOCK_PATTERN = re.compile(r"(?:(?:[#$%&*+\-=_:/\\|;<>^])|\s){3,}")
-# 数字の範囲パターン: 5〜10, 100~200 のような表記を検出する
-# カタカナ長音記号「ー」は電話番号のハイフン代替として使われることが多いため、
-# 範囲セパレータには含めない（〜, ~, ～ のみ対応）
-__NUMBER_RANGE_PATTERN = re.compile(
-    r"(\d+(?:\.\d+)?(?:\s*[a-zA-Z]+)?)\s*[〜~～]\s*(\d+(?:\.\d+)?(?:\s*[a-zA-Z]+)?)"
-)
 # 「2〜3日かかる」「15〜6年前」「七〜八人」のように、1ずつ違う数どうしの数量の範囲を検出する
 ## 終わりが1桁の数で、後ろに日数・人数・年数・個数のような数量の助数詞か単位が続くものだけを対象にする
 ## 算用数字どうしと漢数字どうしを対象にし、どちらが算用数字か漢数字かは置換時に揃っているか確かめる
@@ -239,8 +275,28 @@ __MATH_OPERATOR_PATTERN = re.compile(
 __NUMBER_MULTIPLICATION_PATTERN = re.compile(
     r"(\d+(?:\.\d+)?)\s*([×✖⨯*＊])\s*(\d+(?:\.\d+)?)"
 )
-__NUMBER_COMPARISON_PATTERN = re.compile(r"(\d+)\s*([<＜>＞])\s*(\d+)")
-__WAREKI_PATTERN = re.compile(r"([RHS])(\d{1,2})\.(\d{1,2})\.(\d{1,2})")
+# 比較式の各項 (数値・英数字識別子・ギリシャ文字と任意の冪乗) を表すパターン断片
+__COMPARISON_TERM = (
+    r"(?:[0-9]+(?:\.[0-9]+)?|[A-Za-zΑ-Ωα-ω][0-9]*)(?:[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)?"
+)
+# ASCII の比較演算子から読みへの対応表 (2文字演算子を1文字より先に照合するため先頭に並べる)
+__COMPARISON_OPERATORS = {
+    "<=": "小なりイコール",
+    ">=": "大なりイコール",
+    "!=": "ノットイコール",
+    "<": "小なり",
+    ">": "大なり",
+}
+# 比較演算子全体を照合するパターン断片
+__COMPARISON_OPERATOR = "|".join(re.escape(symbol) for symbol in __COMPARISON_OPERATORS)
+__NUMBER_COMPARISON_PATTERN = re.compile(
+    rf"(?<![A-Za-z0-9.]){__COMPARISON_TERM}"
+    rf"(?:\s*(?:{__COMPARISON_OPERATOR})\s*[+−-]?{__COMPARISON_TERM})+(?![A-Za-z0-9]|\.\d)"
+)
+# 英字1文字の元号略記で書かれた和暦年月日 (「R6.1.1」「H31.4.30」) を検出するパターン
+__WAREKI_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9])([RHS])(\d{1,2})\.(\d{1,2})\.(\d+)(?!\d|\.\d)"
+)
 # 元号に続けて点で区切った和暦の年月日 (「大正15.4.1」「平成元.1.8」) を検出する
 ## 2桁の年を西暦に広げる「98.04.11」の日付や、「6.5.1」の版番号として扱われる前に読む
 __ERA_DOTTED_DATE_PATTERN = re.compile(
@@ -250,6 +306,12 @@ __DATE_EXPAND_PATTERN = re.compile(r"\d{2}[-/\.]\d{1,2}[-/\.]\d{1,2}")
 # 「2/2.5G」のように直後に小数点と数字が続くものは、小数の一部なので日付にしない
 __DATE_PATTERN = re.compile(
     r"(?<!\d)(?:\d{4}[-/\.][0-9]{1,2}[-/\.][0-9]{1,2}|\d{2}[-/\.][0-9]{1,2}[-/\.][0-9]{1,2}|[0-9]{1,2}/[0-9]{1,2}|\d{4}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01]))(?!\d|\.\d)"
+)
+# スラッシュ区切りの日付の範囲 (「7/10-7/12」「7/10(金)〜12(日)」「2026/4/1-5/31」など) を検出するパターン
+## 右端で年月や月が省略された表記は、左端の年月を補って実在する日付かを検証する
+__DATE_RANGE_PATTERN = re.compile(
+    r"(?<![\d/.])(?P<start>(?:\d{4}/)?\d{1,2}/\d{1,2})\s*[-〜～~]\s*"
+    r"(?P<end>(?:\d{4}/)?(?:\d{1,2}/)?\d{1,2})(?![\d/]|\.\d)(?:日(?!間))?"
 )
 __YEAR_MONTH_PATTERN = re.compile(r"(?<!\d)(18|19|20|21|22)(\d{2})/([0-1]?\d)(?!\d)")
 # 「3/0号」「13/15号」のように直後に「号」が続く番号は、かぎ針などの号数なので分数にしない
@@ -270,7 +332,7 @@ __FRACTION_MEASURE_PREFIX_PATTERN = re.compile(
 )
 # 「確率は1/2」「全体の1/3」のように、割合を表す語の後の「1/2」を検出する
 __FRACTION_RATIO_PREFIX_PATTERN = re.compile(
-    r"(?:全体|全部|全員|半数|人口|確率|割合|比率|面積|体積|およそ|ほぼ|わずか)(?:の|は|が)?[ \u3000]*$"
+    r"(?:全体|全部|全員|半数|人口|確率|割合|比率|割[合率]|(?:成功|失敗|勝|達成|合格|正答|応答|利用|稼働)率|面積|体積|およそ|ほぼ|わずか)(?:の|は|が)?[ \u3000]*$"
 )
 # 「2/3以上」「1/10に減った」「5/8インチ」「1/4束」のように、比べる語・増減・長さや束の単位が続く「1/2」を検出する
 ## 「1/2丁目」の「丁目」は住所なので除く
@@ -300,6 +362,19 @@ __TIME_PATTERN = re.compile(r"(\d+)時(\d+)分(?:(\d+)秒)?")
 # コロン区切りの時刻・タイムスタンプ・アスペクト比を検出する
 ## 秒以下の小数はマラソン計時のように単位を付けず秒の直後へ続ける (`5秒101` など)
 __ASPECT_PATTERN = re.compile(r"(\d+)[:：](\d+)(?:[:：](\d+)(?:[.,](\d+))?)?")
+# コロン表記を時刻ではなく比率やスコアとして読む見出し (「画面比:」「スコアは」など) を判定するパターン
+__COLON_RATIO_CONTEXT = re.compile(
+    r"(?:比率|縦横比|画面比|配合比|混合比|縮尺|[縦横]?比|スコア|得点|試合結果)(?:は|が|を|の|で|[:：])?[ \t\u3000]*$"
+)
+# コロン2項の表記を経過時間 (分・秒) として読む前置見出し (「経過時間は」「タイム:」など) を判定するパターン
+__ELAPSED_CONTEXT = re.compile(
+    r"(?:経過時間|所要時間|タイム|記録|再生位置)(?:は|が|を|の|で|[:：])?[ \t\u3000]*$"
+)
+# 見出しの直後にハイフンでつないだ得点表記 (「スコア 3-2」「セットカウント2-1」など) を検出し、「タイ」で読むパターン
+__HYPHENATED_SCORE_PATTERN = re.compile(
+    r"(?P<label>(?:スコア|得点|試合結果|対戦結果|セットカウント)(?:は|が|を|の|で|[:：])?[ \t\u3000]*)"
+    r"(?P<left>[0-9]{1,3})[-−](?P<right>[0-9]{1,3})(?![0-9-]|\.\d)"
+)
 # 「1:1.618」のように小数を含む比を検出し、小数点で比が切れたり時刻と取り違えたりしないようにする
 __DECIMAL_RATIO_PATTERN = re.compile(
     r"(?<![\d:])(?<!\d\.)(\d+(?:\.\d+)?)[:：](\d+(?:\.\d+)?)(?!\d|[.:：]\d)"
@@ -315,9 +390,16 @@ __POWER_PATTERN = re.compile(
     r"(?P<base>[A-Za-z]+|\d+(?:\.\d+)?)?\s*\^\s*"
     r"(?P<sign>[+\-−－ー]?)(?P<exponent>\d+)"
 )
+# Unicode の上付き数字による冪乗表記 (「x²」「10⁻³」「π²」など) を検出し、「のn乗」へ展開するパターン
+__SUPERSCRIPT_POWER_PATTERN = re.compile(
+    r"(?P<base>[A-Za-zΑ-Ωα-ω]+|[0-9]+(?:\.[0-9]+)?)"
+    r"(?P<exponent>[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+)"
+)
 # 「6.02e23」のような指数表記を検出する
 ## 「ξ1e1」「x1e1」のように英字やギリシャ文字に続く数字はベクトルの添字や識別子なので、指数として扱わない
-__EXPONENT_PATTERN = re.compile(r"(?<![A-Za-zΑ-Ωα-ω\d.])(\d+(?:\.\d+)?)[eE]([-+]?\d+)")
+__EXPONENT_PATTERN = re.compile(
+    r"(?<![A-Za-zΑ-Ωα-ω\d.])(?P<sign>[-+−]?)(?P<value>\d+(?:\.\d+)?[eE][-+−]?\d+)(?![0-9]|\.\d)"
+)
 # 指数表記を展開した小数部を、num2words と同じ「零点零一」の書き方の漢数字にする
 __EXPONENT_FRACTION_DIGIT_TRANSLATE_TABLE = str.maketrans(
     "0123456789", "零一二三四五六七八九"
@@ -397,6 +479,51 @@ __VERSION_ABBREVIATION_PATTERN = re.compile(
 ## 英単語のカタカナ読みが「v1.2.3」を1語として扱うと点が消えるので、先に「ブイ」と書き分ける
 __VERSION_V_PATTERN = re.compile(
     r"(?<![A-Za-z])[Vv](?=\d+(?:\.\d+)+(?![\d.]|[A-Za-z]))"
+)
+# 接続先の IPv4 アドレスを、ポート番号と CIDR プレフィックスも含めて照合するパターン
+__IPV4_ADDRESS_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9.])(?P<address>[0-9]{1,3}(?:\.[0-9]{1,3}){3})"
+    r"(?::(?P<port>[0-9]{1,5})|/(?P<prefix>[0-9]{1,2}))?"
+    r"(?![A-Za-z0-9]|\.[0-9]|[:/][0-9])"
+)
+# 版を指す見出しが付いた3項以上の番号は、先頭が2桁でも版番号として読む
+__LABELED_DOTTED_VERSION_PATTERN = re.compile(
+    r"(?P<label>バージョン[ \u3000]?|(?<![A-Za-z])[Vv](?:er(?:sion)?\.?[ \u3000]?)?)"
+    r"(?P<version>(?:0|[1-9][0-9]?)(?:\.(?:0|[1-9][0-9]?)){2,})(?!\.?[0-9]|[A-Za-z])"
+)
+# 入力する認証番号は桁読みとし、「0000ではなく、777777」の訂正後の番号にも適用する
+__AUTHENTICATION_CODE_TEMPLATE = (
+    r"(?P<label>(?:認証コード|確認コード|ワンタイムパスワード|暗証番号)[ \u3000]*"
+    r"(?:は|が|に|[:：、,])?[ \u3000]*[「『\[]?)"
+    r"(?P<first>{digits})(?:(?P<contrast>ではなく[、, \u3000]*)(?P<second>{digits}))?"
+    r"(?=$|[ \u3000、。,.!?！？）」』\]]|です|でした|である|を|が|と|に入力|になります)"
+)
+# 正規化前の本文から4〜8桁の認証コード・暗証番号を検出するパターン
+__AUTHENTICATION_CODE_PATTERN = re.compile(
+    __AUTHENTICATION_CODE_TEMPLATE.format(digits=r"[0-9]{4,8}")
+)
+# 数字1桁をカタカナで桁読みする際の固定読み表 (IPv4・カード番号・認証コード・カラーコードで共用)
+__DIGIT_KANA_READINGS = (
+    "ゼロ",
+    "イチ",
+    "ニー",
+    "サン",
+    "ヨン",
+    "ゴー",
+    "ロク",
+    "ナナ",
+    "ハチ",
+    "キュー",
+)
+# ASCII 数字をカタカナの1桁読みへ変換する str.translate() 用テーブル
+__DIGIT_KANA_TRANSLATE_TABLE = str.maketrans(
+    dict(zip("0123456789", __DIGIT_KANA_READINGS, strict=True))
+)
+# 正規化済み本文から、桁読みカタカナへ展開された認証コードの範囲を再検出するパターン
+__AUTHENTICATION_CODE_READING_PATTERN = re.compile(
+    __AUTHENTICATION_CODE_TEMPLATE.format(
+        digits="(?:" + "|".join(__DIGIT_KANA_READINGS) + "){4,8}"
+    )
 )
 # 負の数の符号 (「値は-0.5」「前年比-3.2%」「－１」) を検出する
 ## 数字・漢数字・英字・閉じ括弧の後の「-」は範囲・引き算・型番や部屋番号の区切りなので除き、「- 1つ目」のように空白が続く箇条書きの記号も除く
@@ -762,6 +889,12 @@ __ADDRESS_EXPLICIT_CONTEXT_PATTERN = re.compile(
 __ADDRESS_ADMINISTRATIVE_NAME_PATTERN = re.compile(
     r"[\u3400-\u4DBF\u4E00-\u9FFF々〆ヶ]{1,16}(?:都|道|府|県|市|区|町|村)"
 )
+# 都道府県名と町村名が続く見出しでは、辞書の読みの選択に使う空白を保持する
+__MUNICIPALITY_HEADING_SPACE_PATTERN = re.compile(
+    r"(?P<name>(?:北海道|東京都|大阪府|京都府|[一-龯]{2,4}県)[一-龯々ぁ-んヶケノ]{1,12}[町村])\u3000+"
+)
+# 都道府県名＋町村名見出しの直後の全角空白を、読点変換とクリーンアップから保護するための仮置き文字
+__MUNICIPALITY_HEADING_SPACE_PLACEHOLDER = "\ue004"
 # 2桁の年の日付と同じ形の住所番地 (「東京都渋谷区渋谷15-10-2」) を日付から外す判定に使う「住所の地名の末尾」パターン
 ## 行政区画名か住所を示す語から数字の直前まで、地名に使う文字だけが続くときにマッチする
 ## 「住所変更の期限」「東京都で発売」のように間に助詞などが入るものは、住所と無関係な語に日付が続くとみなしてマッチさせない
@@ -852,16 +985,28 @@ __RAILWAY_CAR_NUMBER_PATTERN = re.compile(
 __ROOM_NUMBER_IMPLICIT_PATTERN = re.compile(
     r"([\u30A1-\u30FA\u30FC-\u30FF])"  # カタカナのみ（建物名末尾）
     r"(\d{3,}(?:・\d{3,})*)"  # 3桁以上の数字（部屋番号）と、中黒で並べた部屋番号
-    r"(?!号室|号|[a-zA-Z\d"
+    r"(?!号|円|個|本|枚|台|件|人|名|冊|袋|杯|回|歳|分|秒|度|ページ|パーセント|[a-zA-Z\d"
     + __NUMBER_GROUP_SEPARATOR_PLACEHOLDER
     + r"])"  # 後に号室/号/英字/数字/電話番号の組の区切りが続かないこと
 )
 # フロア表記パターン: NF → N階, BNF → 地下N階
 # 後に英字が続く場合は変換しない（5GHz, UTF-8, PDF などを除外）
 __FLOOR_PATTERN = re.compile(
-    r"(?<![a-zA-Z])"  # 前に英字がないこと
-    r"(B)?(\d{1,3})F"  # B（オプション）+ 数字 + F
-    r"(?![a-zA-Z])"  # 後に英字がないこと
+    r"(?<![A-Za-z0-9.])"  # 数字や小数の途中から階数を拾わない
+    r"(?P<building>[A-Z]{2,}?)?(?P<basement>B)?(?P<floor>[0-9]{1,3})F"
+    r"(?![A-Za-z0-9])"  # 後に英数字がないこと
+)
+# 静電容量の文脈 (「静電容量は」「コンデンサ:」など) を判定する前置パターン
+__CAPACITANCE_CONTEXT = re.compile(
+    r"(?:静電容量|電気容量|容量|コンデンサ[ー]?|キャパシタ[ー]?)(?:は|が|の|を|[:：])?[ \t\u3000]*$"
+)
+# フリースレッド Python の版番号接尾辞 (「Python 3.13t」「CPython 3.14t」) を検出し、末尾の t を「トン」ではなく「ティー」と読むパターン
+__SOFTWARE_VERSION_SUFFIX_PATTERN = re.compile(
+    r"(?i:\b(?:Python|CPython|PyPy))[ \t\u3000]+[0-9]+(?:\.[0-9]+)+(?P<suffix>t)(?![A-Za-z0-9])"
+)
+# 映像の解像度＋フレームレート表記 (「1080p60」「720P30」など) を検出し、「ピー」で区切って読むパターン
+__VIDEO_MODE_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9.])([0-9]{3,4})[pP]([0-9]{2,3})(?![A-Za-z0-9])"
 )
 
 # =========== __convert_numbers_to_words() で使う定数・マッピング ===========
@@ -874,21 +1019,14 @@ __UNIT_MAP = {
     "kL": "キロリットル",
     "dL": "デシリットル",
     "mL": "ミリリットル",
+    "ml": "ミリリットル",
     "L": "リットル",
     "km": "キロメートル",
-    "km2": "平方キロメートル",
-    "km3": "立方キロメートル",
-    "m2": "平方メートル",
-    "m3": "立方メートル",
     "ha": "ヘクタール",
     # 「1cc」はコアが助数詞の「シーシー」として「イチシーシ＼ー」とアクセント付きで読むので、カタカナにせずそのまま渡す
     "cc": "cc",
     "cm": "センチメートル",
-    "cm2": "平方センチメートル",
-    "cm3": "立方センチメートル",
     "mm": "ミリメートル",
-    "mm2": "平方ミリメートル",
-    "mm3": "立方ミリメートル",
     "m": "メートル",
     "kg": "キログラム",
     "mg": "ミリグラム",
@@ -930,6 +1068,9 @@ __UNIT_MAP = {
     "GHz": "ギガヘルツ",
     "MHz": "メガヘルツ",
     "kHz": "キロヘルツ",
+    "mHz": "ミリヘルツ",
+    "μHz": "マイクロヘルツ",
+    "nHz": "ナノヘルツ",
     "KHz": "キロヘルツ",
     "Hz": "ヘルツ",
     "Thz": "テラヘルツ",
@@ -941,6 +1082,16 @@ __UNIT_MAP = {
     "hPa": "ヘクトパスカル",
     "hpa": "ヘクトパスカル",
     "HPa": "ヘクトパスカル",
+    "Pa": "パスカル",
+    "kPa": "キロパスカル",
+    "MPa": "メガパスカル",
+    "GPa": "ギガパスカル",
+    "mPa": "ミリパスカル",
+    "μPa": "マイクロパスカル",
+    "mF": "ミリファラド",
+    "μF": "マイクロファラド",
+    "nF": "ナノファラド",
+    "pF": "ピコファラド",
     "Ebps": "エクサビーピーエス",
     "Pbps": "ペタビーピーエス",
     "Tbps": "テラビーピーエス",
@@ -966,29 +1117,69 @@ __UNIT_MAP = {
     "kb": "キロビット",
     "b": "ビット",
 }
-# 単位の正規化パターン (__UNIT_MAP の定義に対応する)
-# ニュース原稿では `200万t` のように概数単位の直後へ物理単位が続くため、数値部に大きな単位を1つだけ含める
-__UNIT_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9])(?P<number>[0-9.]*[0-9](?:[eE][-+]?[0-9]+)?(?:[万億兆京])?)\s*"
-    r"(?P<unit>(?:(k|d|m)?L|(?:k|c|m)m[23]?|m[23]?|m(?![a-zA-Z])|"
-    r"(?:k|m)?g|(?:k|K|M|G|T|P|E)(?:i)?B|B|t|d|h|s|ms|μs|ns|"
-    r"(?:k|m)?Ah|(?:m|k|M|G|T)?Wh|(?:k|m)?A|(?:k|K|M|G|T)?[Hh]z|"
-    r"[Hh][Pp]a|ha|(?:k|K|M|G|T|P|E)?(?:bps|bit|b)))"
-    r"(?P<suffix>/[hs])?"
-    r"(?=($|(?=/([^A-Za-z]|$))|[^/A-Za-z]))"
+# 大文字小文字を区別した単位表を、単独の数量・分数・範囲で共用する
+__UNIT_SYMBOL = "|".join(
+    re.escape(unit) for unit in sorted(__UNIT_MAP, key=len, reverse=True)
 )
-# 漢数字の後の「ha」を検出する
-## 算用数字の後の単位は __UNIT_PATTERN で読むが、白書などに多い「三百ｈａ」「百五十万ｈａ」の漢数字の後は拾えない
-__KANJI_NUMERAL_HECTARE_PATTERN = re.compile(
-    r"(?<=[〇一二三四五六七八九十百千万億兆])ha(?![A-Za-z])"
+# NFKC 前の「㎡」「㎧」などの互換単位記号も、原文の座標で照合する詳細抽出のために単位として認識する
+## 本文の変換では __UNIT_COMPATIBILITY_TABLE で ASCII の単位表記へ戻してから単位を展開する
+__UNIT_NUMERATOR = rf"(?:[kcm]?m(?:\^[23]|[23²³])|(?:{__UNIT_SYMBOL}))"
+# 速度・流量・転送速度の時間分母と、面積・体積に続く単位の分母を読む
+## 濃度などの表記はコアが持つ読みを使う
+__UNIT_DENOMINATOR = rf"(?:min|s(?:\^2|[2²])?|h|(?<=[23²³]/){__UNIT_NUMERATOR})"
+# 単位の末尾境界 (直後に英数字や別の単位記号・分母が続いて識別子や複合単位を途中で切らない条件)
+__UNIT_END = r"(?![A-Za-z0-9μ]|/[A-Za-zμ])"
+# 単独単位および分母付き複合単位 (「m/s」「kg/m^3」等) を表すパターン断片
+__UNIT_EXPRESSION = rf"{__UNIT_NUMERATOR}(?:/{__UNIT_DENOMINATOR})?{__UNIT_END}"
+# 桁区切りカンマ・小数・指数・大数単位 (万・億・兆・京) を含む算用数字の数量を表すパターン断片
+__NUMERIC_QUANTITY = (
+    r"[0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?(?:[eE][-+−]?[0-9]+)?(?:[万億兆京])?"
+)
+# 小数点「点」を含む漢数字の数量を表すパターン断片
+__KANJI_QUANTITY = (
+    r"[零〇一二三四五六七八九十百千万億兆京]+(?:点[零〇一二三四五六七八九]+)?"
+)
+# 漢数字の数量全体を照合するパターン (漢数字＋単位の既定辞書読み判定に使用)
+__KANJI_QUANTITY_PATTERN = re.compile(__KANJI_QUANTITY)
+# 8桁数値の日付誤認回避や略語直後の数量判定に使う日本語の助数詞一覧
+__QUANTITY_COUNTER = r"円|個(?:所)?|箇所|本|枚|台|件|名|人|冊|袋|杯|回|匹|頭|箱|粒|歳|才|秒|分間|時間|日間|ページ"
+__UNIT_PATTERN = re.compile(
+    rf"(?P<number>(?<![A-Za-z0-9.]){__NUMERIC_QUANTITY}|{__KANJI_QUANTITY}|何)"
+    rf"[ \t\u3000]*(?P<unit>{__UNIT_NUMERATOR})(?:/(?P<denominator>{__UNIT_DENOMINATOR}))?{__UNIT_END}"
+)
+# 分数や分数範囲の直後に単位が続くか (「1/2kg」「1/4-1/2mL」など) を判定するパターン
+__UNIT_AFTER_FRACTION = re.compile(rf"[ \t\u3000]*{__UNIT_EXPRESSION}")
+# 単位を伴う分数 (「1/2kg」「3/4L」など) を詳細区間の候補として1まとまりで検出するパターン
+__FRACTION_WITH_UNIT_PATTERN = re.compile(
+    rf"(?<![0-9/])[0-9]+[/／][0-9]+[ \t\u3000]*{__UNIT_EXPRESSION}"
+)
+# 8桁数字の直後に助数詞・単位・通貨記号が続く場合 (「20240101円」等) に日付への誤変換を防ぐための判定パターン
+__QUANTITY_AFTER_DATE = re.compile(
+    rf"[ \t\u3000]*(?:{__QUANTITY_COUNTER}|{__UNIT_EXPRESSION}|[%$¥€£])"
+)
+# Unicode の互換単位記号 (㎡・㎧・µ 等) を ASCII の単位表記へ展開する str.translate() 用テーブル
+__UNIT_COMPATIBILITY_TABLE = str.maketrans(
+    {
+        "㎧": "m/s",
+        "㎨": "m/s2",
+        "㎟": "mm2",
+        "㎠": "cm2",
+        "㎡": "m2",
+        "㎢": "km2",
+        "㎣": "mm3",
+        "㎤": "cm3",
+        "㎥": "m3",
+        "㎦": "km3",
+        "µ": "μ",
+    }
 )
 # 中黒で連結した単位の負の1乗は、数量あたりの値として「マイ」を付けて読む
 ## 英単語や型番内へ広げず、既知の単位だけが連続する表記を対象にする
 __RECIPROCAL_COMPOUND_UNIT_PATTERN = re.compile(
     r"(?<![A-Za-z])(?P<number>[0-9]+(?:\.[0-9]+)?\s*)?(?P<unit>"
-    + "|".join(re.escape(unit) for unit in (*__UNIT_MAP, "ml", "min"))
+    + "|".join(re.escape(unit) for unit in (*__UNIT_MAP, "min"))
     + r")(?P<denominators>(?:[・⋅·](?:"
-    + "|".join(re.escape(unit) for unit in (*__UNIT_MAP, "ml", "min"))
+    + "|".join(re.escape(unit) for unit in (*__UNIT_MAP, "min"))
     + r")(?:\^?[-−－]1|⁻¹))+)(?![A-Za-z0-9]|\.[0-9])"
 )
 # `1h25m23s` のような連続時間表記を検出する
@@ -1010,7 +1201,7 @@ __COMPACT_DURATION_UNIT_MAP = {
 __DEGREE_UNIT_PATTERN = re.compile(
     r"(?P<sign>[+\-−－ー])?\s*"
     r"(?P<number>[0-9.]*[0-9](?:[eE][-+]?[0-9]+)?)\s*"
-    r"(?P<unit>℃|℉|°\s*[CcFf]|度\s*[CcFf]|°|度)"
+    r"(?P<unit>℃|℉|[°度]\s*[CcFf](?![A-Za-z0-9])|°|度)"
 )
 # ページ数表記パターン
 # 「40p」「96P」のような略記を「ページ」に変換する
@@ -1020,14 +1211,15 @@ __PAGE_UNIT_PATTERN = re.compile(
     r"(?<![A-Za-z0-9/])"
     r"(?P<number>\d{1,3}(?:,\d{3})*|\d+)\s*"
     r"(?P<unit>[pP])"
-    r"(?=($|[^/A-Za-z]))"
+    r"(?![/A-Za-z0-9])"
 )
 # 数字の区切りとしてのカンマを削除するためのパターン
 __NUMBER_WITH_SEPARATOR_PATTERN = re.compile("[0-9]{1,3}(,[0-9]{3})+")
 # 読点を桁区切りに使った数 (「1、000名」「29、002フィート」) を検出する
 ## 「1、2、3」のような数の並びと分けるため、3桁ずつの組の後に単位や助数詞の漢字・カタカナが続くものだけを対象にする
 __NUMBER_WITH_JAPANESE_COMMA_SEPARATOR_PATTERN = re.compile(
-    r"(?<![0-9、])[0-9]{1,3}(?:、[0-9]{3})+(?=[\u30a1-\u30fa\u3400-\u4dbf\u4e00-\u9fff々])"
+    r"(?<![0-9、])(?:[0-9]{1,2}(?:、[0-9]{3})+|[0-9]{3}(?:、0[0-9]{2})+(?:、[0-9]{3})*)"
+    r"(?=[\u30a1-\u30fa\u3400-\u4dbf\u4e00-\u9fff々])"
 )
 # 数が連結しないよう正規化が数の前に足した読点の仮置き
 ## 「①100円」の「1、100円」が上の桁区切りと取り違えられて「1100円」にならないよう、桁区切りを除くまでは私用領域の文字で区切る
@@ -1076,8 +1268,34 @@ __CURRENCY_MAP = {
     "₼": "アゼルバイジャンマナト",
     "₾": "ラリ",  # ジョージア・ラリ
 }
+# __CURRENCY_MAP の通貨記号を正規表現の文字クラス用にエスケープした断片
+__CURRENCY_SYMBOLS = re.escape("".join(__CURRENCY_MAP))
+# 前置通貨記号の文字クラス (全角円記号「￥」とバックスラッシュ「\」も含める)
+__CURRENCY_PREFIX = rf"[{__CURRENCY_SYMBOLS}￥\\]"
+# 前置・後置の通貨記号と数値の組み合わせ (「$100」「50€」など) を検出するパターン
 __CURRENCY_PATTERN = re.compile(
     r"([$¥€£₩₹₽₺฿₱₴₫₪₦₡₿﷼₠₢₣₤₥₧₨₭₮₯₰₲₳₵₶₷₸₻₼₾])([0-9.]*[0-9])|([0-9.]*[0-9])([$¥€£₩₹₽₺฿₱₴₫₪₦₡₿﷼₠₢₣₤₥₧₨₭₮₯₰₲₳₵₶₷₸₻₼₾])"
+)
+# 正負の符号を伴う金額表記 (「-$50」「$-50」「-50$」など) を検出し、符号・数値・通貨の順へ揃えるパターン
+__SIGNED_CURRENCY_PATTERN = re.compile(
+    rf"(?<![A-Za-z0-9.])(?:(?P<before>[-+−])(?P<prefix>{__CURRENCY_PREFIX})|"
+    rf"(?P<symbol>{__CURRENCY_PREFIX})(?P<after>[-+−]))"
+    rf"(?P<number>{__NUMERIC_QUANTITY})(?![0-9]|\.\d)"
+    rf"|(?<![A-Za-z0-9.])(?P<suffix_sign>[-+−])(?P<suffix_number>{__NUMERIC_QUANTITY})(?P<suffix>[{__CURRENCY_SYMBOLS}￥])"
+)
+# 展開済みの通貨名 (「ドル」「円」「ユーロ」等) を照合するパターン
+__CURRENCY_READING_PATTERN = re.compile("|".join(__CURRENCY_MAP.values()))
+# 範囲の両端で数値、単位、符号、通貨を個別に照合する
+__NUMBER_RANGE_ENDPOINT = (
+    rf"(?:[+−-]?{__CURRENCY_PREFIX}|{__CURRENCY_PREFIX}[+−-]?|[+−-]?)"
+    rf"(?:{__NUMERIC_QUANTITY}|{__KANJI_QUANTITY})"
+    rf"(?:[ \t\u3000]*(?:{__UNIT_EXPRESSION}|℃|℉|°[CFcf]?|度|%|[{__CURRENCY_SYMBOLS}￥]))?"
+)
+# 数字の範囲パターン: 「5〜10」「100~200」「5V〜12V」「$10〜$20」のような表記を検出し「から」でつなぐ
+## カタカナ長音記号「ー」は電話番号のハイフン代替として使われることが多いため、範囲セパレータには含めない (〜, ~, ～ のみ対応)
+__NUMBER_RANGE_PATTERN = re.compile(
+    rf"(?<![A-Za-z0-9./])(?P<start>{__NUMBER_RANGE_ENDPOINT})[ \t\u3000]*[〜~～][ \t\u3000]*"
+    rf"(?P<end>{__NUMBER_RANGE_ENDPOINT})(?![0-9⁰¹²³⁴⁵⁶⁷⁸⁹]|\.\d)"
 )
 # 波ダッシュを長音にするとカタカナの語になるかを確かめるための、知っているカタカナの語
 ## 「スーパ〜マーケット」「スパ〜クリングワイン」の語中の伸ばしを、「パリ〜ロンドン」の語の範囲と見分けるのに使う
@@ -1116,6 +1334,14 @@ __TIME_WORD_AFTER_RANGE_PATTERN = re.compile(
 __OPEN_ENDED_RANGE_SUFFIX_PATTERN = re.compile(
     r"\s*[〜~～](?=$|[\s、。,.!?！？:;…‥）)」』】〕\]}〉》”’'\"])"
 )
+# 金額が「で」「の」「です」に続く場合も、プランや購入額の下限を「から」で読む
+__OPEN_ENDED_PRICE_RANGE_PATTERN = re.compile(
+    r"((?<![A-Za-z0-9])(?:[0-9零〇一二三四五六七八九十百千万億兆京]+"
+    r"(?:[,、][0-9]{3})*(?:[.点][0-9零〇一二三四五六七八九]+)?[十百千万億兆京]*)"
+    r"\s*(?:"
+    + "|".join(re.escape(unit) for unit in __CURRENCY_MAP.values())
+    + r"))\s*[〜~～](?=で|の)"
+)
 # 終点が省略された数量の範囲は、文末・句読点・閉じ括弧・閉じ引用符・空白の前だけ「から」と読む
 ## 単位は既知の表記に限定し、「7か年戦略〜」など数量以外に続く波ダッシュは長音として残す
 ## 単位のない漢数字は漢字に続くものを除外し、「世界一〜」の末尾も長音として残す
@@ -1152,6 +1378,9 @@ __CHEMICAL_FORMULA_YOMI_MAP: dict[str, str] = {
     "SO2": "エスオーツー",
     "HCl": "エイチシーエル",
     "NaCl": "エヌエーシーエル",
+    "NaOH": "エヌエーオーエイチ",
+    "KOH": "ケーオーエイチ",
+    "NaHCO3": "エヌエーエイチシーオースリー",
 }
 __CHEMICAL_FORMULA_PATTERN = re.compile(
     r"(?<![A-Za-z0-9])"
@@ -1167,6 +1396,27 @@ __CHEMICAL_FORMULA_PATTERN = re.compile(
     + ")"
     + r"(?![A-Za-z0-9])"
 )
+# 化学式で使われる Unicode 下付き数字 (₀〜₉) を ASCII 数字へ変換するテーブル
+__CHEMICAL_SUBSCRIPT_TABLE = str.maketrans("₀₁₂₃₄₅₆₇₈₉", "0123456789")
+# IUPAC の元素記号 (先頭の大文字と任意の小文字で元素の境界を決める)
+__CHEMICAL_ELEMENTS = frozenset(
+    (
+        "H He Li Be B C N O F Ne Na Mg Al Si P S Cl Ar K Ca Sc Ti V Cr Mn Fe Co Ni Cu Zn Ga Ge As Se Br Kr "
+        "Rb Sr Y Zr Nb Mo Tc Ru Rh Pd Ag Cd In Sn Sb Te I Xe Cs Ba La Ce Pr Nd Pm Sm Eu Gd Tb Dy Ho Er Tm Yb Lu "
+        "Hf Ta W Re Os Ir Pt Au Hg Tl Pb Bi Po At Rn Fr Ra Ac Th Pa U Np Pu Am Cm Bk Cf Es Fm Md No Lr "
+        "Rf Db Sg Bh Hs Mt Ds Rg Cn Nh Fl Mc Lv Ts Og"
+    ).split()
+)
+# 元素記号・添字・括弧グループからなる化学式候補 (「H₂O」「Ca(OH)2」「Fe2O3」など) を検出するパターン
+__CHEMICAL_FORMULA_CANDIDATE_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9])(?:[A-Z][a-z]?[0-9₀-₉]{0,3}){2,}(?![A-Za-z0-9₀-₉])"
+)
+# 化学式候補を個別の元素記号・括弧と添字数字の組へ分解するパターン
+__CHEMICAL_ELEMENT_PATTERN = re.compile(r"([A-Z][a-z]?)([0-9]{0,3})")
+# 化学式であることを明示する前置見出し (「化学式は」「分子式:」など) を判定するパターン
+__CHEMICAL_FORMULA_CONTEXT = re.compile(
+    r"(?:化学式|分子式|組成式)[ \t\u3000]*(?:は|が|の|[:：=])?[ \t\u3000]*$"
+)
 
 # =========== __convert_english_to_katakana() で使う定数・正規表現パターン ===========
 
@@ -1176,7 +1426,50 @@ __CHEMICAL_FORMULA_PATTERN = re.compile(
 ## 「B1」「B2」「B6」はビタミンや地下の階 (「ビルB1」) の用法の方が多いので、紙の大きさに入れず英単語のカタカナ読みの経路に残す
 ## 読みとアクセントはコアの辞書の行が持つ
 __CORE_DICTIONARY_ALPHANUMERIC_WORD_PATTERN = re.compile(
-    r"[1-9](?:S?LDK|DK|LK|K)|[2-4]D|[2-6]G|A(?:10|[0-9])|B(?:10|[03-579])|COVID-19"
+    r"[1-9](?:S?LDK|DK|LK|K)|[2-4]D|[2-6]G|A(?:10|[0-9])|B(?:10|[03-579])|COVID-19|2in1"
+)
+# スネークケースの識別子 (「user_name」「max_retry_count」など) を検出し、「アンダーバー」で区切って読むパターン
+__IDENTIFIER_UNDERSCORE_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9_./\\])[a-z][a-z0-9]*(?:_[a-z][a-z0-9]*)+(?![A-Za-z0-9_./\\])"
+)
+# 大文字1文字どうしをハイフンまたはピリオドでつないだ記号 (「F-X」「A.B」など) を検出し、英字と記号を発音するパターン
+__INITIAL_PAIR_IDENTIFIER_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9])([A-Z])([-\.])([A-Z])(?![A-Za-z0-9])"
+)
+# 設定ファイル名など既知の拡張子付きファイル名 (「config.json」「pyproject.toml」など) を検出し、「ドット」で区切って読むパターン
+__DOTTED_IDENTIFIER_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9_./\\])([A-Za-z][A-Za-z0-9]*)\.(json|jsonl|toml|yaml|yml)(?![A-Za-z0-9_./\\])"
+)
+# CamelCase / PascalCase の単語境界 (「camelCase」「HTMLParser」の切れ目) を検出するパターン
+__CAMEL_CASE_BOUNDARY_PATTERN = re.compile(
+    r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])"
+)
+# CamelCase・PascalCase・ハイフン付き型番を詳細抽出の転写区間候補として検出するパターン
+__ENGLISH_IDENTIFIER_DETAIL_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9])(?:[A-Za-z]*[a-z][A-Z][A-Za-z]+|[A-Z]{2,}[a-z][A-Za-z]*|[A-Za-z]+[0-9]+(?:-[A-Za-z0-9]+)+)(?![A-Za-z0-9])"
+)
+# マクロン付き母音を含むローマ字語 (「Tōkyō」「Ōsaka」など) を詳細抽出の転写区間候補として検出するパターン
+__MACRON_WORD_PATTERN = re.compile(
+    r"[A-Za-zāīūēōĀĪŪĒŌ\u0304]*[āīūēōĀĪŪĒŌ\u0304][A-Za-zāīūēōĀĪŪĒŌ\u0304]*"
+)
+# 敬称の略記に英字名が直接続く表記 (「Mr.Smith」「Dr.Watson」など) を詳細抽出の転写区間候補として検出するパターン
+__TITLE_PREFIXED_WORD_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9])Dr[A-Za-z]+(?![A-Za-z0-9])"
+)
+# NFKC 前の互換単位記号付き数量 (「10㎡」「5㎧」など) を詳細区間の候補として検出するパターン
+__UNIT_COMPATIBILITY_DETAIL_PATTERN = re.compile(
+    r"[0-9]+(?:\.[0-9]+)?[㎧㎨㎟㎠㎡㎢㎣㎤㎥㎦]"
+)
+# 勝敗・得点・回数のゼロ (「一対〇」「一勝〇敗」「〇回」など) を伏せ字の「マル」ではなく「ゼロ」として読むパターン
+## 「回路」「回収」「回答」などの熟語に続く「回」と、連続する伏せ字の「〇〇」は除外する
+__QUANTITY_ZERO_PATTERN = re.compile(
+    r"(?P<left>[0-9零一二三四五六七八九十百千万]+)対[〇○◯](?![〇○◯])"
+    r"|(?<![〇○◯])[〇○◯]対(?P<right>[0-9零一二三四五六七八九十百千万]+)"
+    r"|(?<!〇)〇(?!〇)(?=(?:勝|敗|引き分け|回(?!路|収|避|復|答|顧|転|覧|数|目))(?![ァ-ヶー]))"
+)
+# 数の直後の「個所」を、コアが同じ助数詞として安定して読む「箇所」へそろえるパターン
+__COUNTER_VARIANT_PATTERN = re.compile(
+    r"(?<=[0-9零〇一二三四五六七八九十百千万億兆])個所"
 )
 
 __ALPHABET_PATTERN = re.compile(r"[a-zA-Z]")
@@ -1193,7 +1486,7 @@ __ACRONYM_WITH_ENGLISH_NUMBER_PATTERN = re.compile(r"([A-Z]+)(0|[1-9]|1[01])")
 # 「CLV3か国」「SAM4連装」「E8系」「B6判」のように、英字の直後の数の後ろに続く日本語の助数詞を検出する
 ## この数は英字の名前の一部でなく、助数詞で数える数量や型式の番号なので、英字と分けて数を残し、コアに日本語で読ませる (「E8系」は「イーハチケイ」、「B6判」は「ビーロクバン」)
 __JAPANESE_COUNTER_AFTER_ACRONYM_NUMBER_PATTERN = re.compile(
-    r"[かカヶケヵ箇]国|系|判|連装|単位|基"
+    rf"[ \t\u3000]*(?:[かカヶケヵ箇]国|系|判|連装|単位|基|{__QUANTITY_COUNTER})"
 )
 # 大文字の略語を1文字ずつ読むときの英字の読み
 ## 「J」「K」は英単語のカタカナ読みの表の「J1」「K1」(「ジェイワン」「ケーワン」) に揃える
@@ -1228,9 +1521,10 @@ __ACRONYM_LETTER_YOMI_MAP = {
 
 # =========== replace_punctuation() で使う定数・正規表現パターン ===========
 
+# Irodori-TTS 向けに漢数字へ展開する小数表記を検出するパターン
 __IRODORI_DECIMAL_PATTERN = re.compile(r"(?<![\d.])(\d+)\.(\d+)(?![\d.])")
 # 「6.2.1」「4.0.5」のように「.」で3つ以上に区切り、すべての項が先頭にゼロのない1〜2桁の節番号や版番号を検出する
-## 「1.02.003」の識別子や「192.168.0.1」の IP アドレスは、各項を整数として読み替えない
+## 「1.02.003」のようにゼロ埋めを含む識別子は、各項を整数として読み替えない
 __DOTTED_NUMBER_PATTERN = re.compile(
     r"(?<![\d.])(?:0|[1-9]\d?)(?:\.(?:0|[1-9]\d?)){2,}(?!\.?\d)"
 )
@@ -1452,6 +1746,7 @@ __PUNCTUATION_CLEANUP_PATTERN = re.compile(
     + r"\uFF21-\uFF3A\uFF41-\uFF5A"
     # ↓ ギリシャ文字
     + __GREEK_TEXT_CLEANUP_CHAR_CLASS
+    + __MUNICIPALITY_HEADING_SPACE_PLACEHOLDER
     # ↓ PUNCTUATIONS (symbols.py) で定義された半角記号種。但し `…` はすでに `...` に変換されている
     # スラッシュは pyopenjtalk での形態素解析処理で重要なので、例外的に正規化後も残す (g2p 処理内で "." に変換される)
     # pyopenjtalk は「漢字の直後に2つ以上の連続する半角ハイフンがある場合」にその漢字の読みが取得できなくなる謎のバグがあるため、
@@ -1492,6 +1787,7 @@ __IRODORI_PUNCTUATION_CLEANUP_PATTERN = re.compile(
     + r"\uFF21-\uFF3A\uFF41-\uFF5A"
     # ↓ ギリシャ文字
     + __GREEK_TEXT_CLEANUP_CHAR_CLASS
+    + __MUNICIPALITY_HEADING_SPACE_PLACEHOLDER
     # ↓ Irodori-TTS 側で自然な間として扱わせたい日本語記号
     + "".join(
         re.escape(p)
@@ -1606,6 +1902,20 @@ def __normalize_kanji_and_separators(text: str) -> str:
         convert_kanji_zero_digit_sequence, text
     )
 
+    # 勝敗・回数・得点のゼロを数量として渡し、連続する伏せ字は「マル」の経路に残す
+    text = __QUANTITY_ZERO_PATTERN.sub(
+        lambda match: (
+            f"{match['left']}タイゼロ"
+            if match["left"] is not None
+            else f"ゼロタイ{match['right']}"
+            if match["right"] is not None
+            else "ゼロ"
+        ),
+        text,
+    )
+    # 場所を数える「個所」を、同じ助数詞の読みを持つ「箇所」にそろえる
+    text = __COUNTER_VARIANT_PATTERN.sub("箇所", text)
+
     # 5. 数値変換されずに残った〇 (U+3007) を「マル」に変換する
     # Step 1 で全ての丸系文字（○, ◯, ⭕, ⚪ + バリエーションセレクタ付き）は〇に正規化済み
     # Step 3 で電話番号・郵便番号・住所等の数値コンテキスト内の〇は半角 0 に変換済み
@@ -1692,8 +2002,8 @@ def normalize_text(
         for_irodori (bool): Irodori-TTS 向けの正規化ルールを適用するかどうか。
             True のときはテキストエンコーダー入力用に、句読点・括弧・疑問符等を
             全角役物 (、。！？「」… 等) に変換し、通常の日本語文章に近い形にする。
-        return_details (bool): 発話内容を置換した区間の由来も返すかどうか。
-        return_analysis_text (bool): pyopenjtalk の形態素解析に渡す解析用テキストも返すかどうか。
+        return_details (bool): 発話内容を置換した区間の由来も返すかどうか
+        return_analysis_text (bool): pyopenjtalk の形態素解析に渡す解析用テキストも返すかどうか
             解析用テキストは、正規化済みテキストの句読点を音素用の「,」「.」に置き換える前の「、」「。」に戻し、
             数と数の間の中黒を「・」に戻したもの
 
@@ -1702,6 +2012,7 @@ def normalize_text(
     """
 
     original_text = text
+    text = text.replace(__MUNICIPALITY_HEADING_SPACE_PLACEHOLDER, "")
 
     # 笑いを表す「w」は1個なら「ワラ」、2個以上なら「ワラワラ」と読む
     ## 全角と半角の区別で笑いと変数を見分けるので、全角英数を半角にする前の原文で判定する
@@ -1791,12 +2102,9 @@ def normalize_text(
         r"\1、",
         text,
     )
-    # 「二百三十四①」「12③」のように数の直後に続く丸数字も、NFKC で前の数と連結して「2341」「123」にならないよう読点で区切る
-    ## 黒丸数字と白丸数字の境界も手順番号の区切りとして扱い、同じ種類の丸数字の連続は保つ
+    # 数の直後の丸数字と連続する丸数字は、それぞれ独立した項目番号として区切る
     text = re.sub(
-        r"(?<=[0-9〇一二三四五六七八九十百千万])(?=[\u2460-\u24ff\u2776-\u2793\u3251-\u325f\u32b1-\u32bf])"
-        r"|(?<=[❶-❿⓫-⓴➊-➓])(?=[①-⑳➀-➉㉑-㉟㊱-㊿])"
-        r"|(?<=[①-⑳➀-➉㉑-㉟㊱-㊿])(?=[❶-❿⓫-⓴➊-➓])",
+        rf"(?<=[0-9〇一二三四五六七八九十百千万{__CIRCLED_NUMBER_CHARACTERS}])(?=[{__CIRCLED_NUMBER_CHARACTERS}])",
         __ADDED_COMMA_BEFORE_DIGIT_PLACEHOLDER,
         text,
     )
@@ -1868,8 +2176,7 @@ def normalize_text(
         ]
         # 「毎分」が接尾辞の「ゴト」と「ブン」に分かれるのを避け、単位の読みを明示する
         return (match.group("number") or "") + "マイ".join(
-            "フン" if unit == "min" else __UNIT_MAP["mL" if unit == "ml" else unit]
-            for unit in units
+            "フン" if unit == "min" else __UNIT_MAP[unit] for unit in units
         )
 
     text = __RECIPROCAL_COMPOUND_UNIT_PATTERN.sub(
@@ -1878,7 +2185,12 @@ def normalize_text(
 
     # Unicode 正規化前に記号を変換
     # 正規化前でないと ℃ などが unicodedata.normalize() で分割されてしまう
-    res = __replace_symbols(text)
+    address_readings: list[str] = []
+    res = __replace_symbols(
+        text.replace(__ADDRESS_LITERAL_PLACEHOLDER, ""),
+        for_irodori=for_irodori,
+        address_readings=address_readings,
+    )
 
     # 「山田太郎　代表取締役」のような語句を区切る全角空白を読点へ変換
     # 半角スペースが入る箇所で止めて読むかはケースバイケースなため、変換は行わない
@@ -1886,6 +2198,10 @@ def normalize_text(
     ## 「100　200円」のように数どうしの間の全角空白は、桁区切りと取り違えられないよう仮置きの読点にする
     res = re.sub(
         r"(?<=[0-9])\u3000(?=[0-9])", __ADDED_COMMA_BEFORE_DIGIT_PLACEHOLDER, res
+    )
+    # 県名に続く町村名の空白を読点へ変えると、形態素解析が町村名の語を分割する
+    res = __MUNICIPALITY_HEADING_SPACE_PATTERN.sub(
+        r"\g<name>" + __MUNICIPALITY_HEADING_SPACE_PLACEHOLDER, res
     )
     res = res.replace("\u3000", "、")
 
@@ -1934,7 +2250,7 @@ def normalize_text(
     res = res.replace(__ADDED_COMMA_BEFORE_DIGIT_PLACEHOLDER, "、")
 
     # 日付・時刻・単位を展開した後、終点が省略された数量の波ダッシュを「から」に変換する
-    ## 直後に助詞が続く波ダッシュは残し、後段で長音として扱う
+    res = __OPEN_ENDED_PRICE_RANGE_PATTERN.sub(r"\1から", res)
     res = __OPEN_ENDED_NUMBER_RANGE_PATTERN.sub(r"\1から", res)
 
     # 「スーパ〜マーケット」のように、波ダッシュを長音にすると知っているカタカナの語になるものは語中の伸ばしなので、先に長音にする
@@ -1971,25 +2287,12 @@ def normalize_text(
 
             # 単独で1モーラの「二」と「五」は、小数点前の母音を長音にする
             ## Irodori-TTS が自動で変音する「一点三」は原形を保ち、「五ー点六」のような長音だけを補う
-            if integer_digits in {"2", "5"}:
+            if integer_words in {"二", "五"}:
                 integer_words = f"{integer_words}ー"
 
             return f"{integer_words}点{fractional_words}"
 
-        # 「6.2.1」の節番号は区切りごとの数を「点」でつなぎ、句点で区切られたり小数とまとめられたりしないようにする
-        ## 版番号の0は「零」と書くと「レイ」と読まれるので、「ゼロ」と書く
-        res = __DOTTED_NUMBER_PATTERN.sub(
-            lambda m: "点".join(
-                "ゼロ" if part == "0" else str(num2words(int(part), lang="ja"))
-                for part in m.group().split(".")
-            ),
-            res,
-        )
         res = __IRODORI_DECIMAL_PATTERN.sub(convert_irodori_decimal, res)
-    else:
-        # 通常の経路でも節番号・版番号は「6点2点1」と「点」でつなぐ
-        ## 「.」のままだと pyopenjtalk が「4.0.6」を「ヨンテンゼロ、ロク」と2つ目の点で区切って読む
-        res = __DOTTED_NUMBER_PATTERN.sub(lambda m: m.group().replace(".", "点"), res)
 
     # 曜日どうしの範囲は「から」で読み、曜日1文字には「曜」を補って「月曜から金曜」にする
     res = __WEEKDAY_RANGE_WAVE_DASH_PATTERN.sub(
@@ -2028,6 +2331,11 @@ def normalize_text(
     # "5090 32G" → "509032G" → 「ゴジュウマンキュウセンサンジュウニ」のような数字連結を防ぐ
     res = __DIGIT_SPACE_DIGIT_PATTERN.sub(rf"\1{__INTERNAL_PAUSE_PLACEHOLDER}\2", res)
 
+    # URL・メール・パスの読みを、一般文の数量規則をすべて通過した位置に戻す
+    if address_readings:
+        readings = iter(address_readings)
+        res = re.sub(__ADDRESS_LITERAL_PLACEHOLDER, lambda _: next(readings), res)
+
     def finalize(punctuated_text: str) -> str:
         # 結合文字の濁点・半濁点を削除
         # 通常の「ば」等はそのままのこされる、「あ゛」は上で「あ゙」になりここで「あ」になる
@@ -2064,6 +2372,25 @@ def normalize_text(
     )
 
 
+def find_authentication_code_reading_spans(text: str) -> tuple[tuple[int, int], ...]:
+    """
+    正規化済み本文から、桁読みで書き出した認証コードの範囲を返す。
+
+    Args:
+        text (str): 日本語正規化済みの本文
+
+    Returns:
+        tuple[tuple[int, int], ...]: 各認証コードの開始・終了文字位置 (終了位置は排他的)
+    """
+
+    return tuple(
+        match.span(group)
+        for match in __AUTHENTICATION_CODE_READING_PATTERN.finditer(text)
+        for group in ("first", "second")
+        if match.start(group) >= 0
+    )
+
+
 def __collect_normalization_details(
     original_text: str,
     normalized_text: str,
@@ -2093,8 +2420,14 @@ def __collect_normalization_details(
     pattern_candidates: list[tuple[re.Pattern[str], NormalizationCategory, int]] = [
         (__URL_PATTERN, "url", 0),
         (__EMAIL_PATTERN, "email", 1),
+        (__WINDOWS_PATH_PATTERN, "symbol", 1),
+        (__VIDEO_MODE_PATTERN, "unit", 2),
+        (__IPV4_ADDRESS_PATTERN, "number", 2),
+        (__LABELED_DOTTED_VERSION_PATTERN, "number", 2),
+        (__AUTHENTICATION_CODE_PATTERN, "number", 2),
         (__WEEKDAY_PATTERN, "date", 2),
         (__DATE_PATTERN, "date", 3),
+        (__DATE_RANGE_PATTERN, "date", 3),
         (__WAREKI_PATTERN, "date", 4),
         # 元号と、点で区切った年月日を1つの区間にし、年月日だけの再変換で西暦の日付と読まれる食い違いを避ける
         (__ERA_DOTTED_DATE_PATTERN, "date", 4),
@@ -2118,8 +2451,10 @@ def __collect_normalization_details(
         (__DEGREE_UNIT_PATTERN, "unit", 18),
         (__PAGE_UNIT_PATTERN, "unit", 19),
         (__UNIT_PATTERN, "unit", 20),
+        (__UNIT_COMPATIBILITY_DETAIL_PATTERN, "unit", 20),
         (__NUMBER_UNIT_WORD_PATTERN, "unit", 20),
         (__CURRENCY_PATTERN, "unit", 21),
+        (__SIGNED_CURRENCY_PATTERN, "unit", 21),
         (__CHEMICAL_FORMULA_PATTERN, "number", 22),
         (__NUMBER_RANGE_PATTERN, "number", 23),
         (__MIXED_NUMBER_RANGE_PATTERN, "number", 24),
@@ -2127,25 +2462,46 @@ def __collect_normalization_details(
         (__NUMBER_MATH_PATTERN, "number", 26),
         (__NUMBER_MULTIPLICATION_PATTERN, "number", 27),
         (__NUMBER_COMPARISON_PATTERN, "number", 28),
+        (__HYPHENATED_SCORE_PATTERN, "number", 28),
         (__SPOON_FRACTION_PATTERN, "number", 29),
         (__FRACTION_PATTERN, "number", 29),
+        (__FRACTION_WITH_UNIT_PATTERN, "number", 29),
         (__VULGAR_FRACTION_PATTERN, "number", 29),
         (__ZERO_HOUR_PATTERN, "number", 30),
         (__TIME_PATTERN, "number", 31),
         (__ELAPSED_TIMESTAMP_PATTERN, "number", 32),
         (__ASPECT_PATTERN, "number", 33),
         (__POWER_PATTERN, "number", 34),
+        (__SUPERSCRIPT_POWER_PATTERN, "number", 34),
         (__EXPONENT_PATTERN, "number", 35),
         (__IRODORI_DECIMAL_PATTERN, "number", 36),
         (__DOTTED_NUMBER_PATTERN, "number", 36),
         (__KANJI_ZERO_DIGIT_SEQUENCE_PATTERN, "number", 37),
         (__ROMAN_NUMERAL_PATTERN, "number", 38),
+        (__CIRCLED_NUMBER_RUN_PATTERN, "number", 38),
+        (__QUANTITY_ZERO_PATTERN, "number", 39),
+        (__WEATHER_EMOJI_PATTERN, "symbol", 48),
+        (__KAOMOJI_PATTERN, "symbol", 48),
+        (__COLOR_CODE_PATTERN, "symbol", 48),
+        (__ENGLISH_IDENTIFIER_DETAIL_PATTERN, "symbol", 49),
+        (__MACRON_WORD_PATTERN, "symbol", 49),
+        (__TITLE_PREFIXED_WORD_PATTERN, "symbol", 49),
+        (__IDENTIFIER_UNDERSCORE_PATTERN, "symbol", 49),
+        (__INITIAL_PAIR_IDENTIFIER_PATTERN, "symbol", 49),
+        (__DOTTED_IDENTIFIER_PATTERN, "symbol", 49),
     ]
     for pattern, category, priority in pattern_candidates:
         candidates.extend(
             (match.start(), match.end(), category, priority)
             for match in pattern.finditer(search_text)
         )
+
+    # 化学式の候補も通常の英単語と同じ表記を含むため、変換本体で採用する式だけを記録する
+    candidates.extend(
+        (match.start(), match.end(), "number", 22)
+        for match in __CHEMICAL_FORMULA_CANDIDATE_PATTERN.finditer(search_text)
+        if __parse_chemical_formula(match) is not None
+    )
 
     # 「Ⅱ‐四十二」「Ⅱ‐1.1」「Ⅱ‐1〜3」「Ⅱ‐1/128」は後続の数値まで含めて再変換し、区切りの「の」も区間情報へ記録
     for match in __ROMAN_NUMERAL_PATTERN.finditer(search_text):
@@ -2171,7 +2527,9 @@ def __collect_normalization_details(
             candidates.append((match.start(), match.end() + number.end(), "number", 37))
     for match in __NUMBER_SIGN_TO_DROP_PATTERN.finditer(search_text):
         start, end = match.span()
-        ## 数字が続く「#」は、前段の「ナンバー」や短縮ダイヤルの区間になるので、ハッシュタグの語に含めない
+        if __COLOR_CODE_PATTERN.match(search_text, start) is not None:
+            continue
+        # 数字が続く「#」は前段の「ナンバー」や短縮ダイヤルの区間となるため、ハッシュタグの語には含めない
         hashtag_word = re.match(
             r"[A-Za-z_ぁ-んァ-ヶー\u3400-\u4DBF\u4E00-\u9FFF々]"
             r"[A-Za-z0-9_ぁ-んァ-ヶー\u3400-\u4DBF\u4E00-\u9FFF々]*",
@@ -2216,7 +2574,7 @@ def __collect_normalization_details(
     # 数値と百分率記号は一つの発話内容になるため、数値部分を分割しない
     candidates.extend(
         (match.start(), match.end(), "percentage", 0)
-        for match in re.finditer(r"\d+(?:\.\d+)?[%％]", search_text)
+        for match in re.finditer(r"(?<![0-9.])[+−-]?\d+(?:\.\d+)?[%％]", search_text)
     )
 
     # 記号辞書で読みへ変わる記号は、数値や URL に含まれない範囲を個別に記録する
@@ -2250,18 +2608,16 @@ def __collect_normalization_details(
         (start, end, "symbol", 56)
         for start, end in __find_laughing_w_spans(original_text)
     )
-    # NFKC で数字へ展開される囲み数字も、発話内容を変えた元区間として残す
-    candidates.extend(
-        (match.start(), match.end(), "number", 55)
-        for match in re.finditer(r"[❶-❿⓫-⓴➀-➉➊-➓]", search_text)
-    )
-
     # 終点のない範囲は数量から波ダッシュまでをまとめ、先頭の通貨記号も原文の区間に含める
     for match in __OPEN_ENDED_NUMBER_RANGE_PATTERN.finditer(search_text):
         start = match.start()
         if start > 0 and search_text[start - 1] in __CURRENCY_MAP:
             start -= 1
         candidates.append((start, match.end(), "number", 23))
+    candidates.extend(
+        (match.start(), match.end(), "number", 23)
+        for match in __OPEN_ENDED_PRICE_RANGE_PATTERN.finditer(search_text)
+    )
 
     # 英字に続く数字は直前の英単語と合わせて変換し、その語の中で範囲表現かどうかを判定する
     for match in re.finditer(
@@ -2425,9 +2781,7 @@ def __find_laughing_w_spans(text: str) -> list[tuple[int, int]]:
     ## jaconv.z2h() は1文字対1文字のため、半角化した文字列の位置をそのまま原文に使える
     halfwidth_text = jaconv.z2h(text, kana=False, digit=True, ascii=True)
     protected_spans = [
-        match.span()
-        for pattern in (__URL_PATTERN, __EMAIL_PATTERN)
-        for match in pattern.finditer(halfwidth_text)
+        match.span() for match in __ADDRESS_LITERAL_PATTERN.finditer(halfwidth_text)
     ]
 
     spans: list[tuple[int, int]] = []
@@ -2479,7 +2833,9 @@ def __find_laughing_w_spans(text: str) -> list[tuple[int, int]]:
     return spans
 
 
-def __replace_symbols(text: str) -> str:
+def __replace_symbols(
+    text: str, *, for_irodori: bool, address_readings: list[str]
+) -> str:
     """
     記号類の読みを適切に変換する。
     この関数は正規化処理の最初に実行する必要がある（さもなければ英数字のカタカナ変換処理の影響を受けてしまう）。
@@ -2487,13 +2843,27 @@ def __replace_symbols(text: str) -> str:
 
     Args:
         text (str): 正規化するテキスト
+        for_irodori (bool): Irodori-TTS 向けに数字の読みを明示する場合は True
+        address_readings (list[str]): 正規化後に戻す URL・メールアドレス・パスの読みの追加先
 
     Returns:
         str: 正規化されたテキスト
     """
 
-    # 顔文字の目・口・手を除去し、括弧はポーズ処理へ渡す
-    text = __KAOMOJI_PATTERN.sub(r"\1\2", text)
+    # 顔文字全体を除き、直前と直後が数字の場合だけ連結防止の仮読点を残す
+    def remove_kaomoji(match: re.Match[str]) -> str:
+        preceding = match.string[match.start() - 1 : match.start()]
+        following = match.string[match.end() : match.end() + 1]
+        if preceding.isdigit() is True and following.isdigit() is True:
+            return __ADDED_COMMA_BEFORE_DIGIT_PLACEHOLDER
+        return ""
+
+    text = __KAOMOJI_PATTERN.sub(remove_kaomoji, text)
+
+    # 天気を伝える絵文字に述語の読みを補う
+    text = __WEATHER_EMOJI_PATTERN.sub(
+        lambda match: match["context"] + {"☀": "晴れ", "☔": "雨"}[match["emoji"]], text
+    )
 
     # 月・日・時・分・秒のゼロ埋めを除去
     text = __DATE_ZERO_PADDING_PATTERN.sub(r"\1", text)
@@ -2503,12 +2873,22 @@ def __replace_symbols(text: str) -> str:
         lambda m: f"{m.group(1) or m.group(3)}{m.group(2) or m.group(4)}曜日", text
     )
 
+    # URL のホスト・パス・クエリに含まれる記号と IPv4 アドレス・パーセント符号化を読みへ展開する
     def convert_url_symbols(match: re.Match[str]) -> str:
-        url = match.group(0)
+        url = match["url"]
+        # URL のホストとポートは、パスの数字を CIDR と混同せずに読む
+        authority = __IPV4_ADDRESS_PATTERN.fullmatch(match["authority"] or "")
+        if authority is not None:
+            start = match.start("authority") - match.start()
+            end = match.end("authority") - match.start()
+            url = url[:start] + convert_ipv4_address(authority) + url[end:]
         # 記号を日本語に変換
         # コンマの位置は実際に読み上げた際にちょうど良いテンポ感になるように意図的につけたりつけなかったりしている
-        url = url.replace("https://", "エイチティーティーピーエス,")
-        url = url.replace("http://", "エイチティーティーピー,")
+        url = re.sub(r"(?i)^https://", "エイチティーティーピーエス,", url)
+        url = re.sub(r"(?i)^http://", "エイチティーティーピー,", url)
+        url = re.sub(
+            r"(?i)(?:^|(?<=,))www(?=\.)", "ダブリューダブリューダブリュー", url
+        )
         url = url.replace(".com", "ドットコム,")
         url = url.replace(".net", "ドットネット,")
         url = url.replace(".org", "ドットオーグ,")
@@ -2527,14 +2907,22 @@ def __replace_symbols(text: str) -> str:
         url = url.replace(":", "コロン")
         url = url.replace("~", "チルダ")
         url = url.replace("+", "プラス")
-        # % は記号辞書の段階で「パーセント」へ読む。URL 処理では残し、号室判定 (カタカナ直後の 3 桁以上) より後へ回す
+        # パーセント符号化と接する1文字は単位や英単語の一部にせず、該当する英字を読む
+        url = re.sub(
+            r"(?<![A-Za-z0-9])([A-Za-z])(?=%[A-Fa-f0-9]{2})|(%[A-Fa-f0-9]{2})([A-Za-z])(?![A-Za-z0-9])",
+            lambda part: (
+                __ACRONYM_LETTER_YOMI_MAP[part[1].upper()]
+                if part[1] is not None
+                else part[2] + __ACRONYM_LETTER_YOMI_MAP[part[3].upper()]
+            ),
+            url,
+        )
+        url = url.replace("%", "パーセント")
         return url.rstrip(",").replace(",,", ",")
 
-    # URL パターンの処理
-    text = __URL_PATTERN.sub(convert_url_symbols, text)
-
+    # メールアドレスに含まれる記号を読みへ展開する
     def convert_email_symbols(match: re.Match[str]) -> str:
-        email = match.group(0)
+        email = match["email"]
         # 記号を日本語に変換
         # コンマの位置は実際に読み上げた際にちょうど良いテンポ感になるように意図的につけたりつけなかったりしている
         email = email.replace("@", ",アットマーク,")
@@ -2548,10 +2936,114 @@ def __replace_symbols(text: str) -> str:
         email = email.replace("-", "ハイフン")
         email = email.replace("_", "アンダーバー")
         email = email.replace("+", "プラス")
+        email = email.replace("%", "パーセント")
         return email.rstrip(",").replace(",,", ",")
 
-    # メールアドレスパターンの処理
-    text = __EMAIL_PATTERN.sub(convert_email_symbols, text)
+    # ピリオド区切りの版番号または節番号を「点」でつないだ読みへ展開する
+    def read_dotted_number(number: str) -> str:
+        parts = number.split(".")
+        # 版番号中の0は「レイ」に揺れないよう「ゼロ」で書く
+        if for_irodori is True:
+            parts = [
+                "ゼロ" if part == "0" else str(num2words(int(part), lang="ja"))
+                for part in parts
+            ]
+        return "点".join(parts)
+
+    # 見出し付きの版番号 (「Ver.2.1.0」「v1.2.3」「バージョン 2.0.1」) を「バージョン」または「ブイ」と「点」区切りで読む
+    def convert_labeled_version(match: re.Match[str]) -> str:
+        label = match["label"]
+        if label.lower() == "v":
+            label = "ブイ"
+        elif label.startswith("バージョン") is False:
+            label = "バージョン"
+        return label + read_dotted_number(match["version"])
+
+    # 見出しのない3項以上のドット区切り番号 (「6.2.1」「4.0.5」) を、和暦・2桁年日付を除外して版番号・節番号として読む
+    def convert_bare_dotted_number(match: re.Match[str]) -> str:
+        number = match.group()
+        prefix = match.string[max(0, match.start() - 4) : match.start()].rstrip()
+        # 元号付きの日付と実在する2桁年の日付は、後段の年月日表記へ渡す
+        if prefix.endswith(("R", "H", "S", "明治", "大正", "昭和", "平成", "令和")):
+            parts = number.split(".")
+            if len(parts) == 3:
+                year, month, day = map(int, parts)
+                if 1 <= year <= 99 and 1 <= month <= 12 and 1 <= day <= 31:
+                    return number
+        if __DATE_EXPAND_PATTERN.fullmatch(number) is not None:
+            try:
+                datetime.strptime(number, "%y.%m.%d")
+            except ValueError:
+                pass
+            else:
+                return number
+        return read_dotted_number(number)
+
+    # IPv4 アドレス (任意のポート番号・CIDR プレフィックス付き) の範囲を検証し、各オクテットを桁読みで展開する
+    def convert_ipv4_address(match: re.Match[str]) -> str:
+        octets = match["address"].split(".")
+        port = match["port"]
+        prefix = match["prefix"]
+        if (
+            any(int(octet) > 255 for octet in octets)
+            or (port is not None and int(port) > 65535)
+            or (prefix is not None and int(prefix) > 32)
+        ):
+            return match.group()
+        reading = "ドット".join(
+            octet.translate(__DIGIT_KANA_TRANSLATE_TABLE) for octet in octets
+        )
+        if port is not None:
+            reading += "ポート" + port.translate(__DIGIT_KANA_TRANSLATE_TABLE)
+        if prefix is not None:
+            reading += "スラッシュ" + str(num2words(int(prefix), lang="ja"))
+        return reading
+
+    # URL・メール・パス内の数字や記号は番地・日付・数式とは独立して読み、仮文字へ退避する
+    def protect_address_literal(match: re.Match[str]) -> str:
+        if match["url"] is not None:
+            reading = convert_url_symbols(match)
+        elif match["email"] is not None:
+            reading = convert_email_symbols(match)
+        else:
+            path = match["path"]
+            # ドライブ文字を単独で発音してから、パスを構成する区切りを読む
+            if path[1] == ":":
+                path = __ACRONYM_LETTER_YOMI_MAP[path[0].upper()] + path[1:]
+            reading = path.translate(
+                str.maketrans(
+                    {
+                        "\\": "バックスラッシュ",
+                        ":": "コロン",
+                        ".": "ドット",
+                        "_": "アンダーバー",
+                        "-": "ハイフン",
+                    }
+                )
+            )
+        address_readings.append(__convert_english_to_katakana(reading))
+        return __ADDRESS_LITERAL_PLACEHOLDER
+
+    text = __ADDRESS_LITERAL_PATTERN.sub(protect_address_literal, text)
+
+    # Python の版番号に付く t はフリースレッド版の識別子として読む
+    text = __SOFTWARE_VERSION_SUFFIX_PATTERN.sub(
+        lambda match: match.group()[:-1] + "ティー", text
+    )
+    text = __VIDEO_MODE_PATTERN.sub(r"\1ピー\2", text)
+
+    text = __LABELED_DOTTED_VERSION_PATTERN.sub(convert_labeled_version, text)
+    text = __IPV4_ADDRESS_PATTERN.sub(convert_ipv4_address, text)
+    text = __DOTTED_NUMBER_PATTERN.sub(convert_bare_dotted_number, text)
+    text = __AUTHENTICATION_CODE_PATTERN.sub(
+        lambda match: (
+            match["label"]
+            + match["first"].translate(__DIGIT_KANA_TRANSLATE_TABLE)
+            + (match["contrast"] or "")
+            + (match["second"] or "").translate(__DIGIT_KANA_TRANSLATE_TABLE)
+        ),
+        text,
+    )
 
     # プレーンテキストの区切りとして使われる連続記号の塊を検出し、句点一つに畳み込む
     # - 強ターゲット: {'#', '-', '_', '=', ':', '*'} は、3個以上でヒット
@@ -2605,6 +3097,20 @@ def __replace_symbols(text: str) -> str:
     ## （この段階で畳み込むことで、後段の記号読み変換に到達する前に区切り線を排除できる）
     text = collapse_divider_blocks(text)
 
+    # 「<=」「>=」「!=」の等号を含め、連鎖比較式の演算子を一度に展開する
+    text = __NUMBER_COMPARISON_PATTERN.sub(
+        lambda match: re.sub(
+            rf"\s*({__COMPARISON_OPERATOR})\s*|[A-Za-z]",
+            lambda token: (
+                __COMPARISON_OPERATORS[token[1]]
+                if token[1] is not None
+                else __ACRONYM_LETTER_YOMI_MAP[token.group().upper()]
+            ),
+            match.group(),
+        ),
+        text,
+    )
+
     # 数式の等号だけを残して後段で「イコール」と読み、両側が日本語の語の等号は読点へ変換する
     ## 減算記号や範囲を読みへ変える前に、元の記号で判定する
     def convert_equals(match: re.Match[str]) -> str:
@@ -2653,19 +3159,6 @@ def __replace_symbols(text: str) -> str:
     text = __EQUALS_PATTERN.sub(convert_equals, text)
 
     # 数字の範囲を処理
-    def convert_range(match: re.Match[str]) -> str:
-        start = match.group(1)
-        end = match.group(2)
-        # 単位を含む場合は単位も含めて変換
-        # __UNIT_MAP の単位に対応
-        for unit_abbr, unit_full in __UNIT_MAP.items():
-            if unit_abbr in start or unit_full in start:
-                # 省略形から完全な形に変換
-                converted_start = start.replace(unit_abbr, unit_full)
-                converted_end = end.replace(unit_abbr, unit_full)
-                return f"{converted_start}から{converted_end}"
-        return f"{start}から{end}"
-
     # 1ずつ違う数どうしの数量の範囲は、コアが休止を置かずに「ニサンニチ」「ナナハチニン」と読む概数の「2、3日」「7、8人」の形にする
     def convert_adjacent_number_range(match: re.Match[str]) -> str:
         start = match.group("start")
@@ -2693,12 +3186,6 @@ def __replace_symbols(text: str) -> str:
             end = end.translate(__KANJI_TO_DIGIT_TABLE)
         return f"{start}、{end}"
 
-    text = __ADJACENT_NUMBER_RANGE_PATTERN.sub(convert_adjacent_number_range, text)
-    text = __NUMBER_RANGE_PATTERN.sub(convert_range, text)
-    # 数値+単位から一般語へ続く範囲は、残った波ダッシュが後段で長音になる前に展開する
-    text = __MIXED_NUMBER_RANGE_PATTERN.sub(r"\1から", text)
-    # 漢数字や左側に単位を伴う数どうしの範囲も、波ダッシュが後段で長音になる前に展開する
-    text = __NUMERAL_RANGE_PATTERN.sub(r"\1から", text)
     # 英字1文字どうしの範囲は、大文字と小文字が揃い、アルファベット順に進む場合だけ「から」でつなぐ
     ## 「D〜A」のように逆順のものは手順や対応の並びの可能性があるので、従来どおり長音にする
     ## 「A 〜 B 〜 C」の後半のように、空白を挟んで前に波ダッシュが続く並びも範囲にしない
@@ -2725,14 +3212,6 @@ def __replace_symbols(text: str) -> str:
             return "かける"
         return __SYMBOL_YOMI_MAP.get(symbol, symbol)
 
-    def get_comparison_yomi(symbol: str) -> str:
-        # 比較演算子の読み方を定義
-        if symbol in ("<", "＜"):
-            return "小なり"
-        if symbol in (">", "＞"):
-            return "大なり"
-        return symbol
-
     # 数式を処理
     text = __NUMBER_MATH_PATTERN.sub(
         lambda m: (
@@ -2752,35 +3231,26 @@ def __replace_symbols(text: str) -> str:
         if replaced_text == text:
             break
         text = replaced_text
-    # 比較演算子を処理
-    text = __NUMBER_COMPARISON_PATTERN.sub(
-        lambda m: f"{m.group(1)}{get_comparison_yomi(m.group(2))}{m.group(3)}", text
-    )
 
     # 和暦の省略表記を変換
     def convert_wareki(match: re.Match[str]) -> str:
         era = match.group(1)  # R/H/S
         year = int(match.group(2))  # 年
         month = int(match.group(3))  # 月
-        day = int(match.group(4))  # 日
-        # 年の範囲チェック（1-99）
-        if not 1 <= year <= 99:
-            return match.group(0)
-        # 月の範囲チェック（1-12）
-        if not 1 <= month <= 12:
-            return match.group(0)
-        # 日の範囲チェック（1-31）
-        if not 1 <= day <= 31:
-            return match.group(0)
-        # 和暦の変換
-        era_map = {
-            "R": "令和",
-            "H": "平成",
-            "S": "昭和",
-        }
-        if era in era_map:
-            return f"{era_map[era]}{year}年{month}月{day}日"
-        return match.group(0)
+        era_name, first_year = {
+            "R": ("令和", 2019),
+            "H": ("平成", 1989),
+            "S": ("昭和", 1926),
+        }[era]
+        # 日付にならない値も、各項とピリオドを元の順で読み切る
+        if year == 0 or len(match[4]) > 2:
+            return __ACRONYM_LETTER_YOMI_MAP[era] + "点".join(match.groups()[1:])
+        day = int(match[4])
+        try:
+            datetime(first_year + year - 1, month, day)
+        except ValueError:
+            return __ACRONYM_LETTER_YOMI_MAP[era] + "点".join(match.groups()[1:])
+        return f"{era_name}{year}年{month}月{day}日"
 
     # 和暦の省略表記のパターン
     # R6.1.1, H31.4.30, S64.1.7 などにマッチ
@@ -2812,18 +3282,38 @@ def __replace_symbols(text: str) -> str:
 
     text = __VULGAR_FRACTION_PATTERN.sub(convert_vulgar_fraction, text)
 
+    # 分子と分母の数字文字列から「分母ぶんの分子」の読みを作る (分母0や非数値は元の表記を返す)
+    def convert_fraction_values(numerator: str, denominator: str, original: str) -> str:
+        try:
+            numerator_value = int(numerator)
+            denominator_value = int(denominator)
+        except ValueError:
+            return original
+        if denominator_value == 0:
+            return original
+        return f"{num2words(denominator_value, lang='ja')}ぶんの{num2words(numerator_value, lang='ja')}"
+
     def date_to_words(match: re.Match[str]) -> str:
         date_str = match.group(0)
+        before = match.string[: match.start()]
+        # 金額や助数詞が付いた8桁の量は、桁が日付と一致しても元の数値を渡す
+        if date_str.isdecimal() is True and (
+            __QUANTITY_AFTER_DATE.match(match.string, match.end()) is not None
+            or before.endswith((*__CURRENCY_MAP, "￥", "\\"))
+        ):
+            return date_str
         # 「小さじ1/2」「1/3本」のように計量の語や分量の助数詞と組む「1/2」と、
         # 「確率は1/2」「2/3以上」のように割合の語や比べる語と組む「1/2」は、日付ではなく分数
         if re.fullmatch(r"\d{1,2}/\d{1,2}", date_str) is not None and (
-            __FRACTION_MEASURE_PREFIX_PATTERN.search(text[: match.start()]) is not None
-            or __FRACTION_QUANTITY_PATTERN.match(text, match.end()) is not None
-            or __FRACTION_RATIO_PREFIX_PATTERN.search(text[: match.start()]) is not None
-            or __FRACTION_RATIO_SUFFIX_PATTERN.match(text, match.end()) is not None
+            __FRACTION_MEASURE_PREFIX_PATTERN.search(before) is not None
+            or __FRACTION_QUANTITY_PATTERN.match(match.string, match.end()) is not None
+            or __FRACTION_RATIO_PREFIX_PATTERN.search(before) is not None
+            or __FRACTION_RATIO_SUFFIX_PATTERN.match(match.string, match.end())
+            is not None
+            or __UNIT_AFTER_FRACTION.match(match.string, match.end()) is not None
         ):
             numerator, denominator = date_str.split("/")
-            return f"{num2words(int(denominator), lang='ja')}ぶんの{num2words(int(numerator), lang='ja')}"
+            return convert_fraction_values(numerator, denominator, date_str)
         # 住所の地名の直後の「2桁-数字-数字」は、2桁の年の日付ではなく住所番地として後段の住所の正規化に任せる
         ## 日付の変換は住所の変換より前に行うので、ここで除外しないと「東京都渋谷区渋谷15-10-2」が「2015年10月2日」と読まれる
         ## 「期限25-12-31」「東京都で発売25-12-31」のように漢字の語の直後に日付を書くこともあるので、直前の漢字や同じ文の地名だけでは住所と判断せず、
@@ -2842,50 +3332,73 @@ def __replace_symbols(text: str) -> str:
             is not None
         ):
             return date_str
+        if date_str.isdecimal() is True:
+            parts = [date_str[:4], date_str[4:6], date_str[6:]]
+        else:
+            separator = next(character for character in date_str if character in "-./")
+            parts = date_str.split(separator)
+        if len(parts) not in {2, 3} or any(part.isdecimal() is False for part in parts):
+            return date_str
+
+        # 年なしの月日には閏年を用いて2月29日を許容する
+        ## 2桁年の補完は検証用の数値にだけ適用する
+        month, day = map(int, parts[-2:])
+        year = int(parts[0]) if len(parts) == 3 else 2000
+        if len(parts) == 3 and len(parts[0]) == 2:
+            year += 1900 if year >= 50 else 2000
         try:
-            # 連続した数字形式（YYYYMMDD）の場合
-            if len(date_str) == 8 and date_str.isdigit():
-                try:
-                    date = datetime.strptime(date_str, "%Y%m%d")
-                    return f"{date.year}年{date.month}月{date.day}日"
-                except ValueError:
-                    pass
-
-            # 2桁の年を4桁に拡張する処理 (Y/m/d or Y-m-d or Y.m.d の時のみ)
-            if __DATE_EXPAND_PATTERN.match(date_str):
-                # スラッシュまたはハイフンまたはドットで分割して年部分を取得
-                year_str = (
-                    date_str.split("/")[0]
-                    if "/" in date_str
-                    else (
-                        date_str.split("-")[0]
-                        if "-" in date_str
-                        else date_str.split(".")[0]
-                    )
-                )
-                if len(year_str) == 2:
-                    # 50 以降は 1900 年代、49 以前は 2000 年代として扱う
-                    # 98/04/11 → 1998/04/11 / 36-01-01 → 2036-01-01
-                    year_prefix = "19" if int(year_str) >= 50 else "20"
-                    date_str = year_prefix + date_str
-
-            # Y/m/d, Y-m-d, Y.m.d, m/d のパターンを試す
-            for fmt in ["%Y/%m/%d", "%Y-%m-%d", "%Y.%m.%d", "%m/%d"]:
-                try:
-                    date = datetime.strptime(date_str, fmt)
-                    if fmt == "%m/%d":
-                        return f"{date.month}月{date.day}日"
-                    return f"{date.year}年{date.month}月{date.day}日"
-                except ValueError:
-                    continue
-            # どのパターンにも一致しない場合は元の文字列を返す
+            datetime(year, month, day)
+        except ValueError:
             return date_str
-        except Exception:
-            # エラーが発生した場合は元の文字列を返す
-            return date_str
+        return (f"{year}年" if len(parts) == 3 else "") + f"{month}月{day}日"
 
-    # 日付パターンの変換
+    # 左端の日付を基に右端の省略された年月を補って実在を検証し、日付の範囲を「から」で展開する
+    def convert_date_range(match: re.Match[str]) -> str:
+        if (
+            __FRACTION_RATIO_PREFIX_PATTERN.search(match.string, 0, match.start())
+            is not None
+            or __FRACTION_MEASURE_PREFIX_PATTERN.search(match.string, 0, match.start())
+            is not None
+            or __QUANTITY_AFTER_DATE.match(match.string, match.end()) is not None
+        ):
+            return match.group()
+        # 年を省略した範囲の妥当性は、月日と同じ閏年で判定する
+        left = match["start"].split("/")
+        right = match["end"].split("/")
+        left_year, left_month, left_day = map(int, (["2000"] + left)[-3:])
+        right_year = int(right[0]) if len(right) == 3 else left_year
+        right_month = int(right[-2]) if len(right) >= 2 else left_month
+        right_day = int(right[-1])
+        try:
+            datetime(left_year, left_month, left_day)
+            datetime(right_year, right_month, right_day)
+        except ValueError:
+            return match.group()
+        # 省略された年月は左端と共有し、明示された項だけを右端で読む
+        left_reading = (
+            f"{left_year}年" if len(left) == 3 else ""
+        ) + f"{left_month}月{left_day}日"
+        right_reading = (
+            (f"{right_year}年" if len(right) == 3 else "")
+            + (f"{right_month}月" if len(right) >= 2 else "")
+            + f"{right_day}日"
+        )
+        return f"{left_reading}から{right_reading}"
+
+    # NFKC で展開される面積・速さの記号は、日付や分数の判定でも単位として照合する
+    text = text.translate(__UNIT_COMPATIBILITY_TABLE)
+
+    # 日付の範囲を確定してから、日付と数の範囲をそれぞれ展開する
+    text = __DATE_RANGE_PATTERN.sub(convert_date_range, text)
     text = __DATE_PATTERN.sub(date_to_words, text)
+    text = __ADJACENT_NUMBER_RANGE_PATTERN.sub(convert_adjacent_number_range, text)
+    # 左右の数値と単位をそれぞれの境界まで確定し、単位は後段で個別に展開する
+    text = __NUMBER_RANGE_PATTERN.sub(
+        lambda match: f"{match['start']}から{match['end']}", text
+    )
+    # 数値に日本語の単位が続く範囲、終点が一般語の範囲も「から」でつなぐ
+    text = __MIXED_NUMBER_RANGE_PATTERN.sub(r"\1から", text)
+    text = __NUMERAL_RANGE_PATTERN.sub(r"\1から", text)
 
     # 年/月形式の処理（1800-2200年の範囲で、かつ月が1-12の場合のみ）
     def convert_year_month(match: re.Match[str]) -> str:
@@ -2901,15 +3414,7 @@ def __replace_symbols(text: str) -> str:
 
     # 分数の処理
     def convert_fraction(match: re.Match[str]) -> str:
-        try:
-            numerator = int(match.group(1))
-            denominator = int(match.group(2))
-            # 分母が0の「3/0」は分数として成り立たないので、書き換えずに残す
-            if denominator == 0:
-                return match.group(0)
-            return f"{num2words(denominator, lang='ja')}ぶんの{num2words(numerator, lang='ja')}"
-        except ValueError:
-            return match.group(0)
+        return convert_fraction_values(match[1], match[2], match.group())
 
     # 計量スプーンの分数の省略表記を、分母・分子の順を保って展開する
     text = __SPOON_FRACTION_PATTERN.sub(
@@ -2975,11 +3480,19 @@ def __replace_symbols(text: str) -> str:
         return f"{minutes}分{seconds_text}"
 
     # 時間省略の経過時間は、コロン2 段の時刻判定より先に展開する
-    text = __ELAPSED_TIMESTAMP_PATTERN.sub(convert_elapsed_timestamp, text)
+    text = __ELAPSED_TIMESTAMP_PATTERN.sub(
+        lambda match: (
+            match.group()
+            if int(match["seconds"]) > 59
+            or __COLON_RATIO_CONTEXT.search(match.string, 0, match.start()) is not None
+            else convert_elapsed_timestamp(match)
+        ),
+        text,
+    )
 
-    # 時刻またはアスペクト比の処理
+    # 時刻・経過時間・アスペクト比の処理
     # 時刻は 00:00:00 から 27:59:59 までの範囲であれば、分を除き漢数字に変換して「十四時5分三十秒」「二十四時」のように読み上げる
-    # それ以外ならアスペクト比と判断し「十六タイ九」のように読み上げる (「対」にすると「つい」と読んでしまう場合がある)
+    # 経過時間の見出しがあれば2項を「分・秒」で読み、それ以外や比率の見出しがあれば「十六タイ九」のように読む (「対」にすると「つい」と読んでしまう場合がある)
     def convert_time_or_aspect(match: re.Match[str]) -> str:
         hours = int(match.group(1))
         minutes = int(match.group(2))
@@ -2987,11 +3500,25 @@ def __replace_symbols(text: str) -> str:
         fraction = match.group(4)
         seconds = int(seconds_text) if seconds_text is not None else None
 
-        # 時刻として処理する条件をチェック
-        # 時刻らしさを判定：時が0-27の範囲で、分が2桁で表現されている
-        looks_like_time = 0 <= hours <= 27 and len(match.group(2)) == 2
+        # 得点や比の明示を優先し、2項の経過時間では左を分、右を秒として読む
+        is_ratio = (
+            __COLON_RATIO_CONTEXT.search(match.string, 0, match.start()) is not None
+        )
+        if (
+            is_ratio is False
+            and seconds is None
+            and minutes <= 59
+            and __ELAPSED_CONTEXT.search(match.string, 0, match.start()) is not None
+        ):
+            return f"{hours}分{format_timestamp_seconds(minutes, None)}"
+        is_time = (
+            is_ratio is False
+            and hours <= 27
+            and minutes <= 59
+            and len(match.group(2)) == 2
+        )
 
-        if looks_like_time:
+        if is_time:
             # 時刻として処理
             result = f"{num2words(hours, lang='ja')}時"
 
@@ -3038,6 +3565,14 @@ def __replace_symbols(text: str) -> str:
     # 時刻またはアスペクト比パターンの処理（コロンで区切られた時分秒）
     text = __ASPECT_PATTERN.sub(convert_time_or_aspect, text)
 
+    # 得点のハイフンは番地の「の」に置き換わる前に「タイ」で読む
+    text = __HYPHENATED_SCORE_PATTERN.sub(
+        lambda match: (
+            f"{match['label']}{num2words(int(match['left']), lang='ja')}タイ{num2words(int(match['right']), lang='ja')}"
+        ),
+        text,
+    )
+
     def convert_power(match: re.Match[str]) -> str:
         base = match.group("base") or ""
         sign = match.group("sign")
@@ -3057,15 +3592,34 @@ def __replace_symbols(text: str) -> str:
 
         return f"{base}の{sign_text}{exponent}乗"
 
-    # キャレット表記の指数は `^` が後段で消える前に「のn乗」へ展開する
+    # 単位の平方・立方を ASCII にそろえ、残りの上付き数字を指数として展開する
+    text = __UNIT_PATTERN.sub(
+        lambda match: (
+            match.group().translate(__SUPERSCRIPT_DIGIT_TABLE).replace("^", "")
+        ),
+        text,
+    )
+    # 数式中のキャレット表記は「のn乗」へ展開する
     text = __POWER_PATTERN.sub(convert_power, text)
+    text = __SUPERSCRIPT_POWER_PATTERN.sub(
+        lambda match: (
+            __ACRONYM_LETTER_YOMI_MAP.get(match["base"].upper(), match["base"])
+            + "の"
+            + match["exponent"]
+            .translate(__SUPERSCRIPT_DIGIT_TABLE)
+            .replace("-", "マイナス")
+            .replace("+", "プラス")
+            + "乗"
+        ),
+        text,
+    )
 
     # 指数表記の処理
     ## 浮動小数点では「6.02e23」が「六千十九垓九千九百九十九京…」と誤差の桁を含むので、10進数のまま展開する
     ## num2words は小数を float に戻してから読むので、小数部は Decimal の数字列から直接作る
     def convert_exponent(match: re.Match[str]) -> str:
         try:
-            value = Decimal(match.group(0))
+            value = Decimal(match["value"].replace("−", "-"))
         except InvalidOperation:
             return match.group(0)
         # 稀にランダムな英数字 ID のような桁の大きすぎる表記にマッチするので、その一致だけを残す
@@ -3079,8 +3633,26 @@ def __replace_symbols(text: str) -> str:
             words += "点" + fraction_part.translate(
                 __EXPONENT_FRACTION_DIGIT_TRANSLATE_TABLE
             )
-        return words
+        sign = {"-": "マイナス", "−": "マイナス", "+": "プラス", "": ""}[match["sign"]]
+        return sign + words
 
+    # 符号と通貨記号の前後どちらの並び (「-$50」「$-50」「-50$」) も、符号・数値・通貨の順で展開する
+    def convert_signed_currency(match: re.Match[str]) -> str:
+        sign = match["before"] or match["after"] or match["suffix_sign"]
+        currency = match["prefix"] or match["symbol"] or match["suffix"]
+        if currency in {"\\", "￥"}:
+            currency = "¥"
+        number = match["number"] or match["suffix_number"]
+        exponent = __EXPONENT_PATTERN.fullmatch(number)
+        if exponent is not None:
+            number = convert_exponent(exponent)
+        return (
+            ("プラス" if sign == "+" else "マイナス")
+            + number
+            + __CURRENCY_MAP[currency]
+        )
+
+    text = __SIGNED_CURRENCY_PATTERN.sub(convert_signed_currency, text)
     text = __EXPONENT_PATTERN.sub(convert_exponent, text)
 
     # 電話番号・郵便番号・住所・フロア表記の正規化
@@ -3118,6 +3690,23 @@ def __replace_symbols(text: str) -> str:
         ),
         text,
     )
+
+    # 色として指定された16進6桁 (単独行またはカラーコード見出し付き) は値を位取りにせず、先頭の # と各桁を1桁ずつ読む
+    def convert_color_code(match: re.Match[str]) -> str:
+        digits = match.group()[1:]
+        if (
+            match.group() != match.string.strip()
+            and __COLOR_CODE_CONTEXT.search(match.string, 0, match.start()) is None
+        ):
+            return match.group()
+        return "シャープ" + "".join(
+            __ACRONYM_LETTER_YOMI_MAP[digit]
+            if digit in "ABCDEF"
+            else __DIGIT_KANA_READINGS[int(digit)]
+            for digit in digits.upper()
+        )
+
+    text = __COLOR_CODE_PATTERN.sub(convert_color_code, text)
 
     # 数字の前の「#」は番号なので「ナンバー」と読み、ハッシュタグや顔文字の「#」は読まずに除く
     ## 英字の後の「C#」「F#」は、後段の記号辞書で「シャープ」と読む
@@ -3660,6 +4249,9 @@ def __normalize_phone_postal_address_floor(text: str) -> str:
         ## 電話番号は後段のステップ 7 で組をハイフンでつなぎ、コアに1桁ずつ読ませる
         if __PHONE_NO_HYPHEN_PATTERN.match(match.string, match.start(2)) is not None:
             return match.group(0)
+        # 「マイナス100ドル」のように読みを書いた金額も数量として扱う
+        if __CURRENCY_READING_PATTERN.match(match.string, match.end()) is not None:
+            return match.group()
         # 建物名の直後の番号は、号室も号も付かないのでコアには部屋番号の文脈が伝わらない
         ## 数字のまま渡すと4桁は「サンゼンニヒャクヨンジューハチ」と位取りで読まれるので、4桁までを桁読みの漢数字にする
         return prefix_char + "・".join(
@@ -3671,11 +4263,18 @@ def __normalize_phone_postal_address_floor(text: str) -> str:
 
     # 6. フロア表記（NF, BNF）を処理する
     def convert_floor(match: re.Match[str]) -> str:
-        is_basement = match.group(1) is not None  # B がある場合は地下
-        floor_number = match.group(2)
-        if is_basement is True:
-            return f"地下{floor_number}階"
-        return f"{floor_number}階"
+        building = match["building"] or ""
+        floor_number = match["floor"]
+        if (
+            building != ""
+            and has_address_context(match.string[: match.start()]) is False
+        ):
+            return match.group()
+        if match["basement"] is not None:
+            return f"{building}地下{floor_number}階"
+        if __CAPACITANCE_CONTEXT.search(match.string, 0, match.start()) is not None:
+            return f"{floor_number}ファラド"
+        return f"{building}{floor_number}階"
 
     text = __FLOOR_PATTERN.sub(convert_floor, text)
 
@@ -3761,33 +4360,40 @@ def __convert_numbers_to_words(text: str) -> str:
 
     # 単位の変換（平方メートルなどの特殊な単位も含む）
     def convert_unit(match: re.Match[str]) -> str:
+        """
+        数値に続く単位を、指数と分母の情報を保って読みへ展開する。
+
+        Args:
+            match (re.Match[str]): 数値と単位に一致した区間
+
+        Returns:
+            str: 数値と単位の読みを連結した表記
+        """
+
         number = match.group("number")
         unit = match.group("unit")
-        suffix = match.group("suffix")
-        # 特殊な単位の処理
-        if unit.endswith("2"):
-            base_unit = unit[:-1]
-            if base_unit in __UNIT_MAP:
-                return f"{number}平方{__UNIT_MAP[base_unit]}"
-        elif unit.endswith("3"):
-            base_unit = unit[:-1]
-            if base_unit in __UNIT_MAP:
-                return f"{number}立方{__UNIT_MAP[base_unit]}"
-        # 指数表記の場合も単位変換を適用
-        if "e" in str(number).lower():
-            try:
-                num_str = num2words(float(number), lang="ja")
-                unit_str = __UNIT_MAP.get(unit, unit)
-                return f"{num_str}{unit_str}"
-            except (ValueError, OverflowError):
-                pass
-        # 単位が /s で終わるなら「毎秒」、/h で終わるなら「毎時」をつける
-        if suffix == "/s":
-            return f"{number}{__UNIT_MAP.get(unit, unit)}毎秒"
-        elif suffix == "/h":
-            return f"{number}{__UNIT_MAP.get(unit, unit)}毎時"
-        else:
-            return f"{number}{__UNIT_MAP.get(unit, unit)}"
+        denominator = match.group("denominator")
+        # 漢数字に続く cm・g と漢数字で書いた m/s は、コアの助数詞の読みが使える
+        if __KANJI_QUANTITY_PATTERN.fullmatch(number) is not None and (
+            (unit in {"cm", "g"} and denominator is None)
+            or (unit == "m" and denominator == "s")
+        ):
+            return match.group()
+        # 分子・分母の平方と立方を個別に展開する
+        readings = []
+        for symbol in (unit, denominator):
+            if symbol is None:
+                break
+            if symbol in {"s2", "s²"}:
+                readings.append("秒毎秒")
+            elif symbol.endswith(("2", "²", "3", "³")):
+                power = "平方" if symbol[-1] in "2²" else "立方"
+                readings.append(power + __UNIT_MAP[symbol[:-1]])
+            elif len(readings) == 1 and symbol in {"s", "h", "min"}:
+                readings.append({"s": "秒", "h": "時", "min": "分"}[symbol])
+            else:
+                readings.append(__UNIT_MAP[symbol])
+        return number + "毎".join(readings)
 
     # 連続時間表記以外の複合単位は、先頭を日本語化すると後続の数字が英字境界から外れる
     ## 型番内の `E2A` を守る英数字境界を維持したまま、変化がなくなるまで後続単位を順に変換する
@@ -3796,9 +4402,6 @@ def __convert_numbers_to_words(text: str) -> str:
         if converted_res == res:
             break
         res = converted_res
-
-    # 漢数字の後の「ha」も、面積の単位のヘクタールとして読む
-    res = __KANJI_NUMERAL_HECTARE_PATTERN.sub("ヘクタール", res)
 
     # 12,300 のような数字の区切りとしてのカンマを削除
     res = __NUMBER_WITH_SEPARATOR_PATTERN.sub(lambda m: m[0].replace(",", ""), res)
@@ -3818,6 +4421,37 @@ def __convert_numbers_to_words(text: str) -> str:
     )
 
     return res
+
+
+def __parse_chemical_formula(match: re.Match[str]) -> list[tuple[str, str]] | None:
+    """
+    化学式と判断できる英数字列を、元素記号と添字の列に分ける。
+
+    Args:
+        match (re.Match[str]): 元素記号と添字の並びに一致した区間
+
+    Returns:
+        list[tuple[str, str]] | None: 元素記号と添字の組の列 (他の用途と区別できない場合は None)
+    """
+
+    formula = match.group().translate(__CHEMICAL_SUBSCRIPT_TABLE)
+    elements = __CHEMICAL_ELEMENT_PATTERN.findall(formula)
+    # 各記号は大文字小文字を区別する。化学式の文脈がなければ、2文字元素記号と添字を手掛かりにする
+    if any(
+        symbol not in __CHEMICAL_ELEMENTS or count.startswith("0")
+        for symbol, count in elements
+    ):
+        return None
+    if (
+        formula in __CHEMICAL_FORMULA_YOMI_MAP
+        or __CHEMICAL_FORMULA_CONTEXT.search(match.string, 0, match.start()) is not None
+    ):
+        return elements
+    if any(len(symbol) == 2 for symbol, _ in elements) and any(
+        count != "" for _, count in elements
+    ):
+        return elements
+    return None
 
 
 def __convert_english_to_katakana(text: str) -> str:
@@ -3886,41 +4520,6 @@ def __convert_english_to_katakana(text: str) -> str:
 
         return None
 
-    def split_camel_case(word: str) -> list[str]:
-        """
-        CamelCase の単語を分割する。
-        大文字が連続する場合はそれを一つの部分として扱う。
-
-        Args:
-            word (str): 分割する単語
-
-        Returns:
-            list[str]: 分割された部分文字列のリスト
-        """
-
-        parts = []
-        current = word[0]
-        prev_is_upper = word[0].isupper()
-
-        for char in word[1:]:
-            is_upper = char.isupper()
-
-            # 小文字から大文字への変化、または大文字から小文字への変化を検出
-            if (is_upper and not prev_is_upper) or (
-                not is_upper and prev_is_upper and len(current) > 1
-            ):
-                parts.append(current)
-                current = char
-            else:
-                current += char
-
-            prev_is_upper = is_upper
-
-        if current:
-            parts.append(current)
-
-        return parts
-
     def extract_alphabet_chunks(text: str) -> list[tuple[str, int, int]]:
         """
         テキストから連続するアルファベットのチャンクを抽出し、各チャンクとその開始・終了位置を返す。
@@ -3966,7 +4565,10 @@ def __convert_english_to_katakana(text: str) -> str:
 
         # 「3D」「4K」「2LDK」「A4」のように数を英語で読むか日本語で読むかが英字ごとに決まる語は、
         # 読みとアクセントをコアの辞書の行に任せるので、カタカナにせずそのまま返す
-        if __CORE_DICTIONARY_ALPHANUMERIC_WORD_PATTERN.fullmatch(word) is not None:
+        if (
+            __CORE_DICTIONARY_ALPHANUMERIC_WORD_PATTERN.fullmatch(word) is not None
+            or __COMPACT_DURATION_PATTERN.fullmatch(word) is not None
+        ):
             return word
         # print(f"word: {word}")
 
@@ -4036,7 +4638,7 @@ def __convert_english_to_katakana(text: str) -> str:
             return f"{converted_base_word}{numeric_tail}"
 
         # 英単語の末尾に 11 以下の数字 (1.0 のような小数表記を除く) がつく場合の処理 (例: iPhone 11, Pixel8)
-        number_match = __ENGLISH_WORD_WITH_NUMBER_PATTERN.match(word)
+        number_match = __ENGLISH_WORD_WITH_NUMBER_PATTERN.fullmatch(word)
         if number_match:
             base_word = number_match.group(1)
             number = number_match.group(2)
@@ -4118,10 +4720,24 @@ def __convert_english_to_katakana(text: str) -> str:
 
                 sub_words = word.split(separator)
                 katakana_sub_words = []
+                # 連続する数量は、ハイフンを読みから落としても単位の変換まで端点を分けておく
+                if separator == "-" and all(
+                    __UNIT_PATTERN.fullmatch(part) is not None for part in sub_words
+                ):
+                    return " ".join(sub_words)
 
-                for sub in sub_words:
+                for index, sub in enumerate(sub_words):
                     # 大文字小文字に関わらず、分割した単語ごとに個別に変換を試みる
                     converted = process_english_word(sub, enable_romaji_c2k=True)
+                    # USB3-C のように型番の末尾が1文字のときは、コアに英字を残さず読む
+                    if (
+                        separator == "-"
+                        and index > 0
+                        and sub in __ACRONYM_LETTER_YOMI_MAP
+                        and re.fullmatch(r"[A-Za-z]{2,}[0-9]+", sub_words[index - 1])
+                        is not None
+                    ):
+                        converted = __ACRONYM_LETTER_YOMI_MAP[sub]
                     katakana_sub_words.append(converted)
 
                 return join_word.join(katakana_sub_words)
@@ -4134,7 +4750,7 @@ def __convert_english_to_katakana(text: str) -> str:
                 return word
 
             # "iPhone 11" "Pixel8" のようなパターンに一致しない場合のみ処理
-            if not __ENGLISH_WORD_WITH_NUMBER_PATTERN.search(word):
+            if not __ENGLISH_WORD_WITH_NUMBER_PATTERN.fullmatch(word):
                 # 数字（小数点含む）とそれ以外の部分を分割
                 parts = []
                 last_end = 0
@@ -4143,6 +4759,22 @@ def __convert_english_to_katakana(text: str) -> str:
                     # 数字の前の部分を処理
                     if match.start() > last_end:
                         non_number = word[last_end : match.start()]
+                        # 途中に別の数がある名前でも、末尾の「Llama3」は1語の型名として読む
+                        if (
+                            match.end() == len(word)
+                            and len(non_number) > 1
+                            and __ENGLISH_WORD_WITH_NUMBER_PATTERN.fullmatch(
+                                non_number + match.group()
+                            )
+                            is not None
+                        ):
+                            parts.append(
+                                process_english_word(
+                                    non_number + match.group(), enable_romaji_c2k=True
+                                )
+                            )
+                            last_end = match.end()
+                            break
                         parts.append(
                             process_english_word(non_number, enable_romaji_c2k=True)
                         )
@@ -4160,14 +4792,19 @@ def __convert_english_to_katakana(text: str) -> str:
 
                 return "".join(parts)
 
+        # 短い未登録の大文字略語は、コアのアルファベット読みへ渡す
+        if 3 <= len(word) <= 4 and re.fullmatch(r"[A-Z]+", word) is not None:
+            return word
+
         # CamelCase 分割がキャンセルされたかどうかを示すフラグ
         # CamelCase 分割がキャンセルされた場合は、2単語分割もスキップして直接 C2K に渡す
         # これにより、"KonoHa" のような単語が "kono" + "ha" に誤分割されるのを防ぐ
         camel_case_cancelled = False
 
         # 7. CamelCase の複合語を処理
-        if any(c.isupper() for c in word[1:]):  # 2文字目以降に大文字が含まれる
-            parts = split_camel_case(word)
+        if __CAMEL_CASE_BOUNDARY_PATTERN.search(word) is not None:
+            # URLValue の V は Value の先頭なので、大文字の並びの末尾から分離する
+            parts = __CAMEL_CASE_BOUNDARY_PATTERN.split(word)
             result_parts = []
             all_parts_converted = True  # すべてのパーツが変換できたかどうか
 
@@ -4255,6 +4892,7 @@ def __convert_english_to_katakana(text: str) -> str:
         # （例: "KonoHa" が "kono" + "ha" に分割されて "コノハー" になるのを防ぐ）
         if (
             len(word) >= 4
+            and len(word) <= 2 * __C2K_UNREGISTERED_INPUT_LIMIT
             and not word.isupper()
             and enable_romaji_c2k is True
             and camel_case_cancelled is False
@@ -4264,7 +4902,7 @@ def __convert_english_to_katakana(text: str) -> str:
                 # 2単語分割の結果と C2K の結果を比較し、長音記号「ー」が少ない方を選ぶ
                 # これにより、日本語のローマ字読み（例: "Musashi" → "ムサシ"）が
                 # 英語の発音規則に基づいた辞書エントリ（例: "musa" → "ムーサ"）より優先される
-                c2k_result = __characters_to_katakana(word.lower())
+                c2k_result = transliterate_english_word(word)
                 split_long_vowel_count = split_result.count("ー")
                 c2k_long_vowel_count = c2k_result.count("ー")
                 if c2k_long_vowel_count < split_long_vowel_count:
@@ -4278,13 +4916,13 @@ def __convert_english_to_katakana(text: str) -> str:
         ## ref: https://github.com/Patchethium/e2k
         if alpha_chunks and enable_romaji_c2k is True:
             # 英単語の末尾に 11 以下の数字 (1.0 のような小数表記を除く) がつく場合の処理 (例: iPhone 11, Pixel8)
-            number_match = __ENGLISH_WORD_WITH_NUMBER_PATTERN.match(word)
+            number_match = __ENGLISH_WORD_WITH_NUMBER_PATTERN.fullmatch(word)
             if number_match:
                 base_word = number_match.group(1)
                 number = number_match.group(2)
                 # まず base_word をカタカナに変換
                 # c2k は小文字でのみ動作する
-                converted_katakana = __characters_to_katakana(base_word.lower())
+                converted_katakana = transliterate_english_word(base_word)
                 # 数字を英語表現に変換し、それをカタカナに変換
                 number_in_english = num2words(int(number), lang="en")
                 number_katakana = process_english_word(
@@ -4309,7 +4947,7 @@ def __convert_english_to_katakana(text: str) -> str:
                     # いずれかの文字がアルファベットの場合のみ適用
                     if any(__ALPHABET_PATTERN.match(c) for c in chunk):
                         # c2k は小文字でのみ動作する
-                        converted = __characters_to_katakana(chunk.lower())
+                        converted = transliterate_english_word(chunk)
                         converted_any = True
                         replacements.append((start, end, converted))
 
@@ -4345,11 +4983,106 @@ def __convert_english_to_katakana(text: str) -> str:
                 return False
         return True
 
-    # 既知の化学式は英単語分割より先にまとめて読みへ置換する
+    def transliterate_english_word(word: str) -> str:
+        """
+        e2k の出力上限に達した英字列を分割して読み、末尾まで文字を処理する。
+
+        Args:
+            word (str): 辞書で読みが決まらない英字列
+
+        Returns:
+            str: 英字列のカタカナ読み
+        """
+
+        # 長い未登録語は復号の途中でも文末と判定されるので、辞書の最長一致を使って区切る
+        lowercase_word = word.lower()
+        if len(word) > __C2K_UNREGISTERED_INPUT_LIMIT:
+            readings = []
+            position = 0
+            while position < len(word):
+                dictionary_limit = min(
+                    len(word), position + 2 * __C2K_UNREGISTERED_INPUT_LIMIT
+                )
+                for end in range(dictionary_limit, position + 3, -1):
+                    reading = KATAKANA_MAP.get(lowercase_word[position:end])
+                    if reading is not None:
+                        readings.append(reading)
+                        position = end
+                        break
+                else:
+                    limit = min(len(word), position + __C2K_UNREGISTERED_INPUT_LIMIT)
+                    readings.append(
+                        transliterate_english_word(lowercase_word[position:limit])
+                    )
+                    position = limit
+            return "".join(readings)
+
+        # 復号上限まで生成した短い語は、両端を読み切るよう辞書か分割で再試行する
+        reading = __characters_to_katakana(lowercase_word)
+        if len(reading) < __C2K_MAX_LENGTH - 1 or len(word) <= 2:
+            return reading
+        split_reading = try_split_convert(word)
+        if split_reading is not None:
+            return split_reading
+        midpoint = len(word) // 2
+        return transliterate_english_word(word[:midpoint]) + transliterate_english_word(
+            word[midpoint:]
+        )
+
+    # マクロン付き母音を ASCII 英字で表し、ローマ字を英単語変換の対象にする
+    text = text.translate(__MACRON_VOWEL_TABLE)
+
+    # 元素記号は英単語の CamelCase 分割より先に判定し、元素の綴りと添字を読む
+    def convert_chemical_formula(match: re.Match[str]) -> str:
+        """
+        化学式に含まれる元素記号と添字の読みを連結する。
+
+        Args:
+            match (re.Match[str]): 化学式の候補に一致した区間
+
+        Returns:
+            str: 化学式の読み、または化学式と判定できなかった元の表記
+        """
+
+        elements = __parse_chemical_formula(match)
+        if elements is None:
+            return match.group()
+        known_reading = __CHEMICAL_FORMULA_YOMI_MAP.get(match.group())
+        if known_reading is not None:
+            return known_reading
+        reading_parts = []
+        for symbol, count in elements:
+            reading_parts.extend(
+                __ACRONYM_LETTER_YOMI_MAP[letter] for letter in symbol.upper()
+            )
+            if count != "":
+                number = int(count)
+                reading_parts.append(
+                    KATAKANA_MAP[num2words(number, lang="en")]
+                    if number <= 11
+                    else str(num2words(number, lang="ja"))
+                )
+        return "".join(reading_parts)
+
+    text = __CHEMICAL_FORMULA_CANDIDATE_PATTERN.sub(convert_chemical_formula, text)
+    # 単一元素と添字からなる既知の化学式もまとめて読む
     text = __CHEMICAL_FORMULA_PATTERN.sub(
-        lambda match: __CHEMICAL_FORMULA_YOMI_MAP[match.group(1)],
+        lambda match: __CHEMICAL_FORMULA_YOMI_MAP[match[1]], text
+    )
+
+    # 英字の識別子を構成する記号を発話に残す
+    text = __IDENTIFIER_UNDERSCORE_PATTERN.sub(
+        lambda match: match.group().replace("_", "アンダーバー"), text
+    )
+    text = __INITIAL_PAIR_IDENTIFIER_PATTERN.sub(
+        lambda match: (
+            __ACRONYM_LETTER_YOMI_MAP[match[1]]
+            + ("ハイフン" if match[2] == "-" else "ドット")
+            + __ACRONYM_LETTER_YOMI_MAP[match[3]]
+        ),
         text,
     )
+    text = __DOTTED_IDENTIFIER_PATTERN.sub(r"\1ドット\2", text)
 
     # NFKC 処理でいくつかハイフンの変種が U+002D とは別のハイフンである U+2010 に変換されるので、それを通常のハイフンに変換する
     text = text.replace("\u2010", "-")
@@ -4396,8 +5129,11 @@ def __convert_english_to_katakana(text: str) -> str:
         # 敬称パターンのマッチを試みる
         matched = False
         for pattern, replacement in title_patterns:
-            match = re.match(pattern, text[i:])
-            if match:
+            # 敬称は独立語なので、OneDrive や Dropbox の途中では英単語をそのまま読む
+            if current_word != "":
+                break
+            match = re.match(pattern + r"(?![A-Za-z0-9])", text[i:])
+            if match is not None:
                 words.append(replacement)
                 is_english_converted.append(True)  # 敬称は変換されたものとして記録
                 i += len(match.group(0))
@@ -4419,7 +5155,7 @@ def __convert_english_to_katakana(text: str) -> str:
             has_decimal_point = False
 
             # 数字部分を抽出（小数点も含む）
-            while j < len(text) and (text[j].isdigit() or text[j] == "."):
+            while j < len(text) and (text[j] in "0123456789" or text[j] == "."):
                 if text[j] == ".":
                     has_decimal_point = True
                 num_str += text[j]
@@ -4539,7 +5275,7 @@ def __convert_english_to_katakana(text: str) -> str:
                 # 0-11の数字を抽出
                 num_str = ""
                 j = i + 1
-                while j < len(text) and text[j].isdigit():
+                while j < len(text) and text[j] in "0123456789":
                     num_str += text[j]
                     j += 1
                 # 0-11の数字であり、かつその後に英数字が続かない場合
@@ -4548,6 +5284,10 @@ def __convert_english_to_katakana(text: str) -> str:
                     # 「60cm 0.7cm」の0の後に小数点が続く場合は、cm と0を結合せず小数点を保持
                     has_alnum_after = j < len(text) and (
                         __ENGLISH_WORD_PATTERN.match(text[j]) is not None
+                        or __JAPANESE_COUNTER_AFTER_ACRONYM_NUMBER_PATTERN.match(
+                            text, j
+                        )
+                        is not None
                         or (
                             text[j] == "."
                             and j + 1 < len(text)
@@ -4645,7 +5385,7 @@ def replace_punctuation(
     Args:
         text (str): 正規化するテキスト
         for_irodori (bool): Irodori-TTS 向けの正規化ルールを適用するかどうか
-        for_analysis (bool): pyopenjtalk の形態素解析に渡す解析用テキストを作るかどうか。
+        for_analysis (bool): pyopenjtalk の形態素解析に渡す解析用テキストを作るかどうか
             記号の削除は for_analysis=False と同じにして、句読点と中黒の文字以外を正規化済みテキストと一致させる
 
     Returns:
@@ -4698,12 +5438,16 @@ def replace_punctuation(
         # 引用符変換を終えてから内部ポーズ仮文字を "'" へ戻す
         replaced_text = replaced_text.replace(__INTERNAL_PAUSE_PLACEHOLDER, "'")
         return (
-            __IRODORI_ANALYSIS_PUNCTUATION_CLEANUP_PATTERN
-            if for_analysis is True
-            else __IRODORI_PUNCTUATION_CLEANUP_PATTERN
-        ).sub(
-            lambda match: _remove_unreadable_symbols(match, replaced_text),
-            replaced_text,
+            (
+                __IRODORI_ANALYSIS_PUNCTUATION_CLEANUP_PATTERN
+                if for_analysis is True
+                else __IRODORI_PUNCTUATION_CLEANUP_PATTERN
+            )
+            .sub(
+                lambda match: _remove_unreadable_symbols(match, replaced_text),
+                replaced_text,
+            )
+            .replace(__MUNICIPALITY_HEADING_SPACE_PLACEHOLDER, "\u3000")
         )
 
     # 通常経路では内部ポーズ仮文字をそのまま "'" へ戻す
@@ -4726,12 +5470,19 @@ def replace_punctuation(
 
     # 上述以外の文字を削除
     replaced_text = (
-        __ANALYSIS_PUNCTUATION_CLEANUP_PATTERN
-        if for_analysis is True
-        else __PUNCTUATION_CLEANUP_PATTERN
-    ).sub(
-        lambda match: _remove_unreadable_symbols(match, replaced_text),
-        replaced_text,
+        (
+            __ANALYSIS_PUNCTUATION_CLEANUP_PATTERN
+            if for_analysis is True
+            else __PUNCTUATION_CLEANUP_PATTERN
+        )
+        .sub(
+            lambda match: _remove_unreadable_symbols(match, replaced_text),
+            replaced_text,
+        )
+        .replace(
+            __MUNICIPALITY_HEADING_SPACE_PLACEHOLDER,
+            "\u3000" if for_analysis is True else "",
+        )
     )
 
     return replaced_text
