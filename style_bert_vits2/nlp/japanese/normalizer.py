@@ -5,6 +5,7 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Literal, TypeAlias, overload
 
+import pyopenjtalk
 from e2k import C2K, NGram
 from jaconv import jaconv
 from num2words import num2words
@@ -40,7 +41,7 @@ class NormalizationResult(BaseModel):
     details: tuple[NormalizationDetail, ...]
     # text の句読点を音素用の「,」「.」に置き換える前の「、」「。」に戻したテキスト
     ## pyopenjtalk は漢数字や数字の直後の半角「,」「.」を桁区切りや小数点として読むので、形態素解析にはこちらを渡す
-    ## for_irodori=True では句読点を音素用に置き換えないので、text と同じになる
+    ## 括弧や中黒も、辞書が語の境界や読みを判定するために必要な形で残す
     analysis_text: str
 
 
@@ -787,7 +788,7 @@ __KANJI_DECIMAL_PATTERN = re.compile(
     r"(?<![0-9.〇零一二三四五六七八九十百千万億兆])(?<!明治|大正|昭和|平成|令和)"
     r"(?<!(?:明治|大正|昭和|平成|令和)[ \u3000])"
     r"([〇零一二三四五六七八九十百千万億兆]+)\.(?![一二]人)([〇一二三四五六七八九]+)"
-    r"(?![0-9〇一二三四五六七八九十百千万億兆]|\.[0-9〇一二三四五六七八九])"
+    r"(?![0-9〇一二三四五六七八九十百千]|\.[0-9〇一二三四五六七八九])"
 )
 
 # 電話番号・郵便番号の組を区切る記号の仮置き
@@ -840,6 +841,10 @@ __PHONE_NO_HYPHEN_PATTERN = re.compile(
 # 電話の記号の直後の、市外局番を省いた電話番号パターン: ☎XXXX-XXXX / ☎XXXX・XXXX
 __LOCAL_PHONE_AFTER_SYMBOL_PATTERN = re.compile(
     r"(?<=☎)\s*(?<!\d)([1-9]\d{1,3})[-・](\d{4})(?!\d)"
+)
+# 電話記号が明示された番号は、サービスごとに異なる桁の区切りも保持する
+__GROUPED_PHONE_AFTER_SYMBOL_PATTERN = re.compile(
+    r"☎[ \u3000]*([0-9]{2,5})([-・])([0-9]{1,6})\2([0-9]{1,6})(?![0-9]|[-・][0-9])"
 )
 # 郵便番号パターン: 〒 付き（〒 の後にスペースがある場合も対応）
 ## 新聞の投稿先に多い「〒104・8011」のように中黒で区切った郵便番号も対象にし、ハイフン区切りとは別のグループに入れる
@@ -1523,6 +1528,18 @@ __ACRONYM_LETTER_YOMI_MAP = {
 
 # Irodori-TTS 向けに漢数字へ展開する小数表記を検出するパターン
 __IRODORI_DECIMAL_PATTERN = re.compile(r"(?<![\d.])(\d+)\.(\d+)(?![\d.])")
+# Irodori-TTS 向けの小数表記に日数助数詞「日」が続く場合 (「1.5日」等、「日本」は除外) をまとめて検出するパターン
+__IRODORI_DECIMAL_WITH_DAY_PATTERN = re.compile(
+    __IRODORI_DECIMAL_PATTERN.pattern + r"(日(?!本))?"
+)
+# 小数の直後の三点リーダーを、NFKC でピリオドに展開される前に退避する
+__DECIMAL_ELLIPSIS_PATTERN = re.compile(r"(?<![\d.])(\d+\.\d+)(?:…|\.{3})(?![\d.])")
+# 小数直後の三点リーダーを一時的に保持する仮置き文字
+__DECIMAL_ELLIPSIS_PLACEHOLDER = "\ue018"
+# 半角の空白を削除する前に、転写後も英字のまま残った単語の境界に印を付ける
+__ENGLISH_WORD_SPACE_PLACEHOLDER = "\ue019"
+# 転写後も英字のまま残った単語どうしの間の半角空白・タブを検出するパターン
+__ENGLISH_WORD_SPACE_PATTERN = re.compile(r"(?<=[A-Za-z])[ \t]+(?=[A-Za-z])")
 # 「6.2.1」「4.0.5」のように「.」で3つ以上に区切り、すべての項が先頭にゼロのない1〜2桁の節番号や版番号を検出する
 ## 「1.02.003」のようにゼロ埋めを含む識別子は、各項を整数として読み替えない
 __DOTTED_NUMBER_PATTERN = re.compile(
@@ -1564,6 +1581,10 @@ __SYMBOL_REPLACE_MAP = {
     ")": "'",
     "「": "'",
     "」": "'",
+    "『": "'",
+    "』": "'",
+    "〈": "'",
+    "〉": "'",
     "《": "'",
     "》": "'",
     "【": "'",
@@ -1678,7 +1699,7 @@ __CJK_TEXT_CLEANUP_CHAR_CLASS = (
 ## 人名・地名・辞書表層に出る可能性がある漢字とかなは、OpenJTalk が読めない可能性があっても表層を欠けさせない
 __JAPANESE_TEXT_CLEANUP_CHAR_CLASS = (
     # ↓ ひらがな、カタカナ
-    r"\u3040-\u309F\u30A0-\u30FF"
+    r"\u3040-\u309F\u30A0-\u30FF\u31F0-\u31FF"
     # ↓ 変体仮名・小書きかな・かな拡張
     ## 現代文では稀だが、固有名詞や引用文の表層として現れた場合に無言削除すると読みと表層の対応が崩れる
     + r"\U0001AFF0-\U0001AFFF\U0001B000-\U0001B16F"
@@ -1747,6 +1768,7 @@ __PUNCTUATION_CLEANUP_PATTERN = re.compile(
     # ↓ ギリシャ文字
     + __GREEK_TEXT_CLEANUP_CHAR_CLASS
     + __MUNICIPALITY_HEADING_SPACE_PLACEHOLDER
+    + __ENGLISH_WORD_SPACE_PLACEHOLDER
     # ↓ PUNCTUATIONS (symbols.py) で定義された半角記号種。但し `…` はすでに `...` に変換されている
     # スラッシュは pyopenjtalk での形態素解析処理で重要なので、例外的に正規化後も残す (g2p 処理内で "." に変換される)
     # pyopenjtalk は「漢字の直後に2つ以上の連続する半角ハイフンがある場合」にその漢字の読みが取得できなくなる謎のバグがあるため、
@@ -1758,7 +1780,15 @@ __PUNCTUATION_CLEANUP_PATTERN = re.compile(
 )
 # 解析用テキストで、音素用の「,」「.」へ置き換えずに残す句読点
 ## pyopenjtalk は漢数字や数字の直後の半角「,」「.」を桁区切りや小数点として読むので、形態素解析には「、」「。」のまま渡す
-__ANALYSIS_PUNCTUATION_MAP = {",": "、", ".": "。"}
+__ANALYSIS_PUNCTUATION_MAP = {
+    symbol: {",": "、", ".": "。"}.get(replacement, replacement)
+    for symbol, replacement in __SYMBOL_REPLACE_MAP.items()
+}
+# 辞書が引用と法人略記を識別できるように、括弧の種類を保つ
+__ANALYSIS_PUNCTUATION_MAP.update(
+    {symbol: symbol for symbol in "「」『』〈〉《》【】[]"}
+)
+__ANALYSIS_PUNCTUATION_MAP.update({"(": "（", ")": "）"})
 # 解析用テキストで、数と数の間にある中黒を検出する
 ## 「1・2年生」の数を並べる区切りは休止なしに読み、「〇・五％」の縦書きの小数点は小数として読むことを、コアが前後の数と単位から決める
 ## 「統一・一本化」のように漢字の語の一部になっている漢数字の後の中黒は、数の間の中黒にしない
@@ -1771,7 +1801,7 @@ __ANALYSIS_PUNCTUATION_CLEANUP_PATTERN = re.compile(
     __PUNCTUATION_CLEANUP_PATTERN.pattern.removesuffix(
         __PUNCTUATION_CLEANUP_PATTERN_SUFFIX
     )
-    + r"、。・"
+    + r"、。・「」『』（）〈〉《》【】\[\]"
     + __PUNCTUATION_CLEANUP_PATTERN_SUFFIX
 )
 __IRODORI_PUNCTUATION_CLEANUP_PATTERN = re.compile(
@@ -1788,6 +1818,7 @@ __IRODORI_PUNCTUATION_CLEANUP_PATTERN = re.compile(
     # ↓ ギリシャ文字
     + __GREEK_TEXT_CLEANUP_CHAR_CLASS
     + __MUNICIPALITY_HEADING_SPACE_PLACEHOLDER
+    + __ENGLISH_WORD_SPACE_PLACEHOLDER
     # ↓ Irodori-TTS 側で自然な間として扱わせたい日本語記号
     + "".join(
         re.escape(p)
@@ -1803,6 +1834,10 @@ __IRODORI_PUNCTUATION_CLEANUP_PATTERN = re.compile(
                 "）",
                 "「",
                 "」",
+                "『",
+                "』",
+                "〈",
+                "〉",
                 "/",
                 "—",
                 "@",
@@ -1848,6 +1883,15 @@ def __normalize_kanji_and_separators(text: str) -> str:
     Returns:
         str: 正規化されたテキスト
     """
+
+    # 行頭の白丸の後に空白や漢数字で始まる語が続くときは、箇条書きの記号として落とす
+    ## 番号や数量を表すゼロ、伏せ字、正誤のマルとして使う白丸は後段に渡す
+    text = re.sub(
+        r"(?m)^[ \t\u3000]*[○◯](?:[ \t\u3000]+(?=[ぁ-んァ-ヿ一-龯])"
+        r"|(?=[一二三四五六七八九][一-龯])(?![一二三四五六七八九][一二三四五六七八九十百千万億兆]))",
+        "",
+        text,
+    )
 
     # 1. ゼロの表記揺れ文字を〇（U+3007 IDEOGRAPHIC NUMBER ZERO）に正規化する
     # ○ (U+25CB), ◯ (U+25EF), ⭕ (U+2B55), ⚪ (U+26AA) 等の丸系 Unicode 文字が
@@ -2004,8 +2048,7 @@ def normalize_text(
             全角役物 (、。！？「」… 等) に変換し、通常の日本語文章に近い形にする。
         return_details (bool): 発話内容を置換した区間の由来も返すかどうか
         return_analysis_text (bool): pyopenjtalk の形態素解析に渡す解析用テキストも返すかどうか
-            解析用テキストは、正規化済みテキストの句読点を音素用の「,」「.」に置き換える前の「、」「。」に戻し、
-            数と数の間の中黒を「・」に戻したもの
+            解析用テキストは句読点を「、」「。」に戻し、括弧と辞書照合に必要な中黒も残す
 
     Returns:
         str | NormalizationResult: 正規化されたテキスト、または置換区間・解析用テキストを含む結果
@@ -2040,6 +2083,9 @@ def normalize_text(
     text = jaconv.z2h(
         text, kana=False, digit=True, ascii=True, ignore="\u3000"
     )  # 全角スペースは変換しない
+
+    # 小数に続く省略の点を、小数点や版番号の区切りから分離する
+    text = __DECIMAL_ELLIPSIS_PATTERN.sub(r"\1" + __DECIMAL_ELLIPSIS_PLACEHOLDER, text)
 
     # 「03 1234 5678」のように空白で区切った電話番号を、ハイフン区切りの電話番号と同じ形にする
     ## 全角空白は後段で読点に、半角空白は数字連結防止の「'」に変わり、組ごとに「センニヒャクサンジューヨン」と位取りで読まれるため、
@@ -2166,6 +2212,12 @@ def normalize_text(
             "の" if len(match.group()) > len(match.group(1)) else ""
         )
 
+    # 全角空白で始まる図表の表題を、番号と独立した句として処理する
+    text = re.sub(
+        r"(?m)^([ \t\u3000]*[図表][Ⅰ-ⅫⅬⅭⅮⅯ]+[‐‑−-][0-9〇零一二三四五六七八九十百千]+)\u3000+(?=[ぁ-んァ-ヿ一-龯])",
+        r"\1。",
+        text,
+    )
     text = __ROMAN_NUMERAL_PATTERN.sub(convert_roman_numeral, text)
 
     # 複合単位の指数を、マイナス記号の変換や英語の読み替えより先に解釈する
@@ -2213,9 +2265,63 @@ def normalize_text(
     # NFKC が変換しない装飾付き数字だけを追加で ASCII 数字へ展開する
     res = res.translate(__NON_NFKC_ENCLOSED_NUMBER_TRANSLATE_TABLE)
 
-    # OpenJTalk (MeCab) 辞書に存在しない可能性が高い旧字体を新字体に統一し、辞書ヒット率を高める
-    ## NFKC 正規化後に実行することで、NFKC で統一しきれない旧字体も新字体に置換できる
-    res = res.translate(__ITAIJI_TRANSLATE_TABLE)
+    # 新字体への変換で辞書にある固有名詞の境界や読みを壊さないよう、原表記も照合する
+    converted_itaiji = res.translate(__ITAIJI_TRANSLATE_TABLE)
+    if converted_itaiji != res:
+        converted_characters = list(converted_itaiji)
+        # 漢字の連続部分だけを照合し、MeCab の文字位置を元の文字列へ直接戻せるようにする
+        for kanji_match in re.finditer(
+            r"[" + __CJK_TEXT_CLEANUP_CHAR_CLASS + r"々]+", res
+        ):
+            original_kanji = kanji_match.group()
+            converted_kanji = converted_itaiji[kanji_match.start() : kanji_match.end()]
+            if original_kanji == converted_kanji:
+                continue
+            _, original_morphs = pyopenjtalk.run_mecab_detailed(original_kanji)
+            _, converted_morphs = pyopenjtalk.run_mecab_detailed(converted_kanji)
+            original_boundaries = {
+                0,
+                *(morph["char_span"][1] for morph in original_morphs),
+            }
+            for morph in original_morphs:
+                start, end = morph["char_span"]
+                if (
+                    end - start < 2
+                    or morph["is_unknown"] is True
+                    or morph["features"][3] != "人名"
+                    or original_kanji[start:end] == converted_kanji[start:end]
+                ):
+                    continue
+                # 辞書にある姓名全体の読みは、原表記の語の途中で切れる別人名よりも優先する
+                if any(
+                    candidate["is_unknown"] is False
+                    and candidate["dictionary_index"] > morph["dictionary_index"]
+                    and candidate["features"][2] == "固有名詞"
+                    and candidate["char_span"][0]
+                    <= start
+                    < end
+                    <= candidate["char_span"][1]
+                    and set(candidate["char_span"]) <= original_boundaries
+                    for candidate in converted_morphs
+                ):
+                    continue
+                # 新字体で語全体を含む辞書語として読める場合は、既定の読みを維持する
+                if morph["dictionary_index"] == 0 and any(
+                    candidate["is_unknown"] is False
+                    and candidate["char_span"][0]
+                    <= start
+                    < end
+                    <= candidate["char_span"][1]
+                    and set(candidate["char_span"]) <= original_boundaries
+                    and candidate["features"][8] != morph["features"][8]
+                    for candidate in converted_morphs
+                ):
+                    continue
+                offset = kanji_match.start()
+                converted_characters[offset + start : offset + end] = original_kanji[
+                    start:end
+                ]
+        res = "".join(converted_characters)
 
     # 二の字点は pyopenjtalk が読みに展開しないため、「代〻」を「代代」のように直前の漢字の繰り返しへ変換
     ## 先頭や漢字以外の直後にある 〻 は読みを確定できないので、後続のクリーンアップで削除する
@@ -2290,9 +2396,10 @@ def normalize_text(
             if integer_words in {"二", "五"}:
                 integer_words = f"{integer_words}ー"
 
-            return f"{integer_words}点{fractional_words}"
+            # 小数部の末尾と「日」が「五日」などの暦日へ再解析されないよう助数詞の読みを明示する
+            return f"{integer_words}点{fractional_words}{'ニチ' if match[3] else ''}"
 
-        res = __IRODORI_DECIMAL_PATTERN.sub(convert_irodori_decimal, res)
+        res = __IRODORI_DECIMAL_WITH_DAY_PATTERN.sub(convert_irodori_decimal, res)
 
     # 曜日どうしの範囲は「から」で読み、曜日1文字には「曜」を補って「月曜から金曜」にする
     res = __WEEKDAY_RANGE_WAVE_DASH_PATTERN.sub(
@@ -2321,10 +2428,24 @@ def normalize_text(
 
     res = __WORD_RANGE_WAVE_DASH_PATTERN.sub(convert_word_range_wave_dash, res)
 
+    # 名詞に続く格助詞「へ」の波ダッシュは省略の間にし、「へー」という感動詞との誤認を防ぐ
+    for match in reversed(
+        list(re.finditer(r"(?<=[ぁ-ん一-龯々ァ-ヴー])へ[〜～~]+", res))
+    ):
+        previous_words = pyopenjtalk.run_mecab(res[: match.start()])
+        if len(previous_words) > 0 and previous_words[-1].split(",", 2)[1] == "名詞":
+            res = res[: match.start()] + "へ..." + res[match.end() :]
+
     # 「～」と「〜」と「~」も長音記号として扱う
     res = res.replace("~", "ー")
     res = res.replace("～", "ー")
     res = res.replace("〜", "ー")
+
+    # 小数を処理し終えた位置に三点リーダーを戻す
+    res = res.replace(__DECIMAL_ELLIPSIS_PLACEHOLDER, "..." if for_irodori else "…")
+
+    # どちらも英字のまま残った語の間では、空白を残して辞書が個別に照合できるようにする
+    res = __ENGLISH_WORD_SPACE_PATTERN.sub(__ENGLISH_WORD_SPACE_PLACEHOLDER, res)
 
     # 数字と数字の間のスペースを内部ポーズ仮文字に変換
     # replace_punctuation() で半角スペースが削除される前に処理することで、
@@ -2335,6 +2456,39 @@ def normalize_text(
     if address_readings:
         readings = iter(address_readings)
         res = re.sub(__ADDRESS_LITERAL_PLACEHOLDER, lambda _: next(readings), res)
+
+    # 読点にすると辞書の読みが変わる文では、形態素解析まで語の間の中黒を渡す
+    ## 一般的な列挙の読点と休止は維持し、数の中黒は各経路の既存の規則に任せる
+    word_middle_dot_positions: set[int] = set()
+    if "・" in res and (for_irodori or return_analysis_text or return_details):
+        number_positions = {
+            match.start(1)
+            for match in __ANALYSIS_NUMBER_MIDDLE_DOT_PATTERN.finditer(res)
+        }
+        word_positions = {
+            match.start()
+            for match in re.finditer(
+                r"(?<=[ぁ-んァ-ヴー一-龯])・(?=[ぁ-んァ-ヴー一-龯])", res
+            )
+        } - number_positions
+        if len(word_positions) > 0:
+            comma_separated = "".join(
+                "、" if index in word_positions else character
+                for index, character in enumerate(res)
+            )
+            dictionary_readings: list[str] = []
+            for candidate in (res, comma_separated):
+                _, morphs = pyopenjtalk.run_mecab_detailed(candidate)
+                dictionary_readings.append(
+                    "".join(
+                        morph["features"][8]
+                        for morph in morphs
+                        if morph["is_unknown"] is False
+                        and morph["features"][1] != "記号"
+                    )
+                )
+            if dictionary_readings[0] != dictionary_readings[1]:
+                word_middle_dot_positions = word_positions
 
     def finalize(punctuated_text: str) -> str:
         # 結合文字の濁点・半濁点を削除
@@ -2351,15 +2505,27 @@ def normalize_text(
         )
 
     # 句読点等正規化、読めない文字を削除
-    normalized_text = finalize(replace_punctuation(res, for_irodori=for_irodori))
+    normalized_text = finalize(
+        replace_punctuation(
+            res,
+            for_irodori=for_irodori,
+            word_middle_dot_positions=word_middle_dot_positions
+            if for_irodori
+            else None,
+        )
+    )
 
     if return_details is False and return_analysis_text is False:
         return normalized_text
 
-    # 解析用テキストは、句読点を「、」「。」のまま、数と数の間の中黒を「・」のまま残し、それ以外は正規化済みテキストと同じ処理を通す
-    ## Irodori-TTS 向けは句読点を音素用の記号へ置き換えないので、正規化済みテキストと違うのは数と数の間の中黒だけになる
+    # 解析用テキストでは、句読点・括弧と、辞書の読みを決める中黒の区別を保つ
     analysis_text = finalize(
-        replace_punctuation(res, for_irodori=for_irodori, for_analysis=True)
+        replace_punctuation(
+            res,
+            for_irodori=for_irodori,
+            for_analysis=True,
+            word_middle_dot_positions=word_middle_dot_positions,
+        )
     )
     return NormalizationResult(
         text=normalized_text,
@@ -2435,6 +2601,7 @@ def __collect_normalization_details(
         (__RAILWAY_CAR_NUMBER_PATTERN, "number", 5),
         (__POSTAL_CODE_WITH_SYMBOL_PATTERN, "number", 5),
         (__POSTAL_CODE_PATTERN, "number", 6),
+        (__GROUPED_PHONE_AFTER_SYMBOL_PATTERN, "number", 7),
         (__PHONE_HYPHENATED_PATTERN, "number", 7),
         (__PHONE_NO_HYPHEN_PATTERN, "number", 8),
         (__ADDRESS_STANDALONE_3PART_WITH_ROOM_PATTERN, "number", 9),
@@ -2474,7 +2641,14 @@ def __collect_normalization_details(
         (__POWER_PATTERN, "number", 34),
         (__SUPERSCRIPT_POWER_PATTERN, "number", 34),
         (__EXPONENT_PATTERN, "number", 35),
-        (__IRODORI_DECIMAL_PATTERN, "number", 36),
+        (
+            __IRODORI_DECIMAL_WITH_DAY_PATTERN
+            if for_irodori
+            else __IRODORI_DECIMAL_PATTERN,
+            "number",
+            36,
+        ),
+        (__KANJI_DECIMAL_PATTERN, "number", 36),
         (__DOTTED_NUMBER_PATTERN, "number", 36),
         (__KANJI_ZERO_DIGIT_SEQUENCE_PATTERN, "number", 37),
         (__ROMAN_NUMERAL_PATTERN, "number", 38),
@@ -3122,6 +3296,16 @@ def __replace_symbols(
             and __MATH_RIGHT_TERM_PATTERN.match(after) is not None
         ):
             return "="
+        # 紙面参照、配信元、番組表をつなぐ等号は新聞の区切りとして扱う
+        if re.match(r"[ \t]*(?:\d+面(?:参照|へ|に|掲載))", after) is not None or (
+            re.search(r"(?<![A-Za-z])[A-Z]{2,}[ \t]*$", before) is not None
+            and re.match(
+                r"[ \t]*(?:共同|時事|ロイター|写真|深夜|早朝|正午|(?:午前|午後)\d|\d+時)",
+                after,
+            )
+            is not None
+        ):
+            return "、"
         # 「面積=縦×横」のように等号と同じ句に算術演算子があれば、語の式として数式
         clause_before = re.search(r"[^、。,!?！？\u3000\n「」『』=]*$", before)
         clause_after = re.match(r"[^、。,!?！？\u3000\n「」『』=]*", after)
@@ -3879,6 +4063,10 @@ def __normalize_phone_postal_address_floor(text: str) -> str:
         len3 = len(group3)
         total_digits = len1 + len2 + len3
 
+        # フリーダイヤルは区切り位置が変わっても、0120 で始まる10桁なら同じ番号として読む
+        if group1 == "0120" and total_digits == 10:
+            return __NUMBER_GROUP_SEPARATOR_PLACEHOLDER.join((group1, group2, group3))
+
         # 各グループの桁数バリデーション
         # グループ1: 2〜5桁（市外局番）
         # グループ2: 1〜4桁（市内局番）
@@ -4135,6 +4323,15 @@ def __normalize_phone_postal_address_floor(text: str) -> str:
 
     text = __POSTAL_CODE_WITH_SYMBOL_PATTERN.sub(convert_postal_with_symbol, text)
 
+    # 電話記号がある3組の番号は、地番の判定に入る前に組の境界を保護する
+    text = __GROUPED_PHONE_AFTER_SYMBOL_PATTERN.sub(
+        lambda match: (
+            __NUMBER_GROUP_SEPARATOR_PLACEHOLDER.join((match[1], match[3], match[4]))
+            + _MARKER
+        ),
+        text,
+    )
+
     # 2. ハイフン区切り電話番号を処理する
     # 日付パターンは既に変換済みなので、ここでは電話番号パターンのみがマッチする
     def convert_phone_hyphenated_with_marker(match: re.Match[str]) -> str:
@@ -4373,6 +4570,16 @@ def __convert_numbers_to_words(text: str) -> str:
         number = match.group("number")
         unit = match.group("unit")
         denominator = match.group("denominator")
+        # 体操名と鉛筆の硬度は、後続の語で単位のバイトと読み分ける
+        if (
+            unit == "B"
+            and re.match(
+                r"[ \t]*(?:体操|(?:の)?(?:鉛筆|えんぴつ|エンピツ))",
+                match.string[match.end() :],
+            )
+            is not None
+        ):
+            return f"{number}ビー"
         # 漢数字に続く cm・g と漢数字で書いた m/s は、コアの助数詞の読みが使える
         if __KANJI_QUANTITY_PATTERN.fullmatch(number) is not None and (
             (unit in {"cm", "g"} and denominator is None)
@@ -4671,6 +4878,24 @@ def __convert_english_to_katakana(text: str) -> str:
         # 1.2 小文字に変換した上で試す
         katakana_word = KATAKANA_MAP.get(word.lower())
         if katakana_word:
+            # ローマ字と同じつづりの2文字の略語は、英字のまま文中の読みを決める
+            if word in {"SA", "LA"}:
+                return word
+            # 単語として読まれる大文字列は、小文字の読みと異なる辞書登録があれば元表記を優先する
+            if (
+                len(word) >= 3
+                and word.isascii() is True
+                and word.isalpha() is True
+                and word.isupper() is True
+                and __should_transliterated_word_by_ngram(word) is True
+            ):
+                _, morphs = pyopenjtalk.run_mecab_detailed(word)
+                if (
+                    len(morphs) == 1
+                    and morphs[0]["is_unknown"] is False
+                    and morphs[0]["features"][8] != katakana_word
+                ):
+                    return word
             return katakana_word
 
         # 2. 末尾のピリオドを除去して再試行
@@ -5371,7 +5596,11 @@ def __convert_english_to_katakana(text: str) -> str:
 
 
 def replace_punctuation(
-    text: str, *, for_irodori: bool = False, for_analysis: bool = False
+    text: str,
+    *,
+    for_irodori: bool = False,
+    for_analysis: bool = False,
+    word_middle_dot_positions: set[int] | None = None,
 ) -> str:
     """
     句読点等を正規化し、読み上げに不要な文字を除去する。
@@ -5380,13 +5609,13 @@ def replace_punctuation(
     ひらがな・カタカナ・漢字・数字・アルファベット・ギリシャ文字と共に残す。
     for_irodori=True の時、自然な日本語表記 (。、！？「」… 等) に変換する。
     for_analysis=True の時、for_irodori=False なら「,」「.」になる句読点を「、」「。」のまま残し、
-    for_irodori の値によらず数と数の間の中黒を「・」のまま残す。
+    括弧と数の間の中黒を残す。
 
     Args:
         text (str): 正規化するテキスト
         for_irodori (bool): Irodori-TTS 向けの正規化ルールを適用するかどうか
         for_analysis (bool): pyopenjtalk の形態素解析に渡す解析用テキストを作るかどうか
-            記号の削除は for_analysis=False と同じにして、句読点と中黒の文字以外を正規化済みテキストと一致させる
+        word_middle_dot_positions (set[int] | None): 原表記を残す語の間の中黒の文字位置
 
     Returns:
         str: 正規化されたテキスト
@@ -5406,14 +5635,14 @@ def replace_punctuation(
         return ""
 
     # 解析用テキストで「・」のまま残す、数と数の間の中黒の位置
-    number_middle_dot_positions = (
-        {
+    preserved_middle_dot_positions = (
+        set() if word_middle_dot_positions is None else word_middle_dot_positions.copy()
+    )
+    if for_analysis is True:
+        preserved_middle_dot_positions.update(
             match.start(1)
             for match in __ANALYSIS_NUMBER_MIDDLE_DOT_PATTERN.finditer(text)
-        }
-        if for_analysis is True
-        else set()
-    )
+        )
 
     # Irodori-TTS 向けには異なる正規化ルールを適用
     if for_irodori is True:
@@ -5422,8 +5651,8 @@ def replace_punctuation(
 
         def _replace_irodori_symbol(match: re.Match[str]) -> str:
             matched = match.group()
-            # 解析用テキストでは、数と数の間の中黒を「、」にせず「・」のまま残す
-            if match.start() in number_middle_dot_positions:
+            # 辞書に渡す中黒を「・」のまま残す
+            if match.start() in preserved_middle_dot_positions:
                 return matched
             return __IRODORI_SYMBOL_REPLACE_MAP[matched]
 
@@ -5448,22 +5677,22 @@ def replace_punctuation(
                 replaced_text,
             )
             .replace(__MUNICIPALITY_HEADING_SPACE_PLACEHOLDER, "\u3000")
+            .replace(__ENGLISH_WORD_SPACE_PLACEHOLDER, " ")
         )
 
     # 通常経路では内部ポーズ仮文字をそのまま "'" へ戻す
     text = text.replace(__INTERNAL_PAUSE_PLACEHOLDER, "'")
 
     # 句読点を辞書で置換
-    ## 解析用テキストでは、「,」「.」になる句読点を「、」「。」のまま残し、数と数の間の中黒は「・」のまま残す
+    ## 解析用テキストでは、括弧と辞書照合に必要な中黒を保つ
+    symbol_map = (
+        __ANALYSIS_PUNCTUATION_MAP if for_analysis is True else __SYMBOL_REPLACE_MAP
+    )
     replaced_text = __SYMBOL_REPLACE_PATTERN.sub(
-        lambda x: (
-            x.group()
-            if x.start() in number_middle_dot_positions
-            else __ANALYSIS_PUNCTUATION_MAP.get(
-                __SYMBOL_REPLACE_MAP[x.group()], __SYMBOL_REPLACE_MAP[x.group()]
-            )
-            if for_analysis is True
-            else __SYMBOL_REPLACE_MAP[x.group()]
+        lambda match: (
+            match.group()
+            if match.start() in preserved_middle_dot_positions
+            else symbol_map[match.group()]
         ),
         text,
     )
@@ -5483,6 +5712,7 @@ def replace_punctuation(
             __MUNICIPALITY_HEADING_SPACE_PLACEHOLDER,
             "\u3000" if for_analysis is True else "",
         )
+        .replace(__ENGLISH_WORD_SPACE_PLACEHOLDER, " ")
     )
 
     return replaced_text

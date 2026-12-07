@@ -8,6 +8,147 @@ from style_bert_vits2.nlp.japanese.normalizer import normalize_text
 
 @pytest.mark.parametrize("for_irodori", [False, True])
 @pytest.mark.parametrize(
+    ("text", "expected_pronunciation"),
+    [
+        ("負債総額は約二十六．一兆円", "ニジューロクテンイッチョーエン"),
+        ("事業費は二．五億円です。", "テンゴオクエン"),
+        ("売上は三．二万円です。", "テンニマンエン"),
+        ("０．０１０１１０…", "テンゼロイチゼロイチイチゼロ"),
+        ("円周率は3.14159…", "サンテンイチヨンイチゴーキュー"),
+        ("円周率は3.14159...", "サンテンイチヨンイチゴーキュー"),
+        ("0120・8960・81", "ゼロイチニーゼロハチキューロクゼロハチイチ"),
+        ("☎0070・800・874040", "ゼロゼロナナゼロハチゼロゼロハチナナヨンゼロヨンゼロ"),
+        ("１．５日稼動", "イッテンゴニチカドー"),
+        ("平均３．５日から", "サンテンゴニチカラ"),
+        ("納期は1.5日です", "イッテンゴニチ"),
+        ("REITを買う", "リート"),
+        ("SAに寄る", "エスエイ"),
+        ("LAに着く", "エルエー"),
+        ("海・空港", "カイクーコー"),
+        ("小豆・水", "アズキミズ"),
+        ("上・下流コスト", "ジョーカリューコスト"),
+        ("○一方", "イッポー"),
+        ("○一般のお客様", "イッパン"),
+        ("一勝〇敗", "イッショーゼロハイ"),
+        ("一対〇", "イチタイゼロ"),
+        ("＝１面参照", "イチメンサンショー"),
+        ("ＮＨＫ＝深夜…", "シンヤ"),
+        ("ＡＰ＝共同", "キョードー"),
+        ("2+3=5", "ニプラスサンイコールゴ"),
+        ("いつもの場所へ〜", "バショエ"),
+        ("あなたへ〜", "アナタエ"),
+        ("へ〜、そうなんだ", "ヘー"),
+        ("ABZORB SBS", "アブゾーブエスビーエス"),
+        ("図Ⅱ‐四十三　米の販売状況", "サンコメノハンバイジョーキョー"),
+        ("ユーカㇻ", "ユーカラ"),
+        ("『君に任せる』", "キミニマカセル"),
+        ("東京衣裳（株）", "カブシキガイシャ"),
+        ("涼一『君のセンス…』", "キミノセンス"),
+        ("『寒い朝』", "サムイアサ"),
+        ("真〈本当の〉", "シンホントーノ"),
+        ("宗廣真澄ピアノリサイタル", "ムネヒロマスミ"),
+        ("石伏叡齋師", "エーサイシ"),
+        ("三Ｂ体操の教室に参加した。", "サンビータイソー"),
+        ("3Bの鉛筆で描いた。", "サンビーノエンピツ"),
+        ("データは3Bです。", "サンバイト"),
+    ],
+)
+def test_normalizer_preserves_audited_pronunciation(
+    text: str, expected_pronunciation: str, for_irodori: bool
+) -> None:
+    """辞書解析に必要な境界を保持し、数値や固有名詞の読みを保つ。"""
+
+    result = normalize_text(text, for_irodori=for_irodori, return_details=True)
+    # Irodori-TTS の読み補助は正規化済みテキスト、SBV2 の G2P は解析用テキストを使う
+    analysis_text = result.text if for_irodori else result.analysis_text
+    pronunciation = "".join(
+        mapping["pron"].replace("’", "")
+        for mapping in pyopenjtalk.g2p_mapping(analysis_text, use_tsqyomi=False)
+        if mapping["pos"] != "記号"
+    )
+    assert expected_pronunciation in pronunciation
+    if text.startswith("○"):
+        assert "ゼロ" not in pronunciation
+    if "＝" in text:
+        assert "イコール" not in pronunciation
+    if "体操" in text or "鉛筆" in text:
+        assert "バイト" not in pronunciation
+
+    # 置換区間は元の入力と正規化済みテキストそれぞれの部分文字列を指す
+    for detail in result.details:
+        assert text[detail.original_start : detail.original_end] == detail.original_text
+        assert (
+            result.text[detail.normalized_start : detail.normalized_end]
+            == detail.normalized_text
+        )
+
+
+@pytest.mark.parametrize(
+    ("text", "for_irodori", "original", "normalized"),
+    [
+        ("約二十六．一兆円です。", False, "二十六．一", "二十六点一"),
+        (
+            "連絡先は☎0070・800・874040です。",
+            False,
+            "☎0070・800・874040",
+            "0070-800-874040",
+        ),
+        ("連絡先は0120・8960・81です。", True, "0120・8960・81", "0120-8960-81"),
+        ("平均３．５日からです。", True, "３．５日", "三点五ニチ"),
+        ("円周率は3.14159…", True, "3.14159", "三点一四一五九"),
+        ("図Ⅱ‐四十三　米の販売状況", False, "Ⅱ‐四十三", "二の四十三"),
+    ],
+)
+def test_normalizer_tracks_contextual_number_spans(
+    text: str, for_irodori: bool, original: str, normalized: str
+) -> None:
+    """原文に戻せるよう、文脈に依存する数量の置換区間を記録する。"""
+
+    result = normalize_text(text, for_irodori=for_irodori, return_details=True)
+    assert any(
+        detail.original_text == original and detail.normalized_text == normalized
+        for detail in result.details
+    )
+
+
+@pytest.mark.parametrize(
+    ("text", "speech_text", "analysis_text"),
+    [
+        ("海・空港", "海,空港", "海・空港"),
+        ("小豆・水", "小豆,水", "小豆・水"),
+        ("涼一「君に任せる」", "涼一'君に任せる'", "涼一「君に任せる」"),
+        ("東京衣裳（株）", "東京衣裳'株'", "東京衣裳（株）"),
+        ("涼一『君のセンス…』", "涼一'君のセンス...'", "涼一『君のセンス...』"),
+        ("真〈本当の〉", "真'本当の'", "真〈本当の〉"),
+        ("ABZORB SBS", "ABZORB SBS", "ABZORB SBS"),
+    ],
+)
+def test_normalizer_keeps_dictionary_boundaries_for_analysis(
+    text: str, speech_text: str, analysis_text: str
+) -> None:
+    """SBV2 の発声記号の対応を保ち、解析では辞書が読む区切りを使う。"""
+
+    result = normalize_text(text, return_analysis_text=True)
+    assert result.text == speech_text
+    assert result.analysis_text == analysis_text
+
+
+def test_normalizer_distinguishes_ellipsis_from_version_separator() -> None:
+    """省略を表す点に続く小数と、点で区切る版番号を区別する。"""
+
+    assert (
+        normalize_text("円周率は3.14159…", for_irodori=True)
+        == "円周率は三点一四一五九…"
+    )
+    assert normalize_text("版番号は3.14.1です。") == "版番号は3点14点1です."
+    assert (
+        normalize_text("版番号は3.14.1です。", for_irodori=True)
+        == "版番号は三点十四点一です。"
+    )
+
+
+@pytest.mark.parametrize("for_irodori", [False, True])
+@pytest.mark.parametrize(
     ("text", "expected"),
     [
         ("10mg〜20mg", "10ミリグラムから20ミリグラム"),
