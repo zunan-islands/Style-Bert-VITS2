@@ -163,10 +163,31 @@ def test_irodori_keeps_only_dictionary_middle_dots() -> None:
     assert result.text == result.analysis_text == "小豆・水と遺伝、加齢。犬、猫！"
 
 
-def test_middle_dot_comparison_passes_one_sentence_to_mecab() -> None:
+@pytest.mark.parametrize("for_irodori", [False, True])
+@pytest.mark.parametrize("blank_line", ["\n\n", "\n \n"])
+def test_acceptance_list_preserves_circles_only_in_its_block(
+    blank_line: str, for_irodori: bool
+) -> None:
+    """空行をまたいで可否の見出しが通常の箇条書きに掛かるのを防ぐ。"""
+
+    source = f"予定\n○一日の流れを確認{blank_line}申込可否\n○一般のお客様\n× ボールペン"
+    result = normalize_text(source, for_irodori=for_irodori, return_details=True)
+    assert (
+        result.analysis_text
+        == "予定。一日の流れを確認。。申込可否。マル一般のお客様。バツボールペン"
+    )
+    assert [
+        detail.normalized_text
+        for detail in result.details
+        if detail.original_text == "○"
+    ] == ["", "マル"]
+
+
+@pytest.mark.parametrize("sentence_end", ["。", ". "])
+def test_middle_dot_comparison_passes_one_sentence_to_mecab(sentence_end: str) -> None:
     """文が増えても、中黒1個の比較で MeCab に渡すテキストは一文分に収まる。"""
 
-    sentence = "犬・猫。"
+    sentence = "犬・猫" + sentence_end
     sentence_count = 48
     with patch.object(
         pyopenjtalk, "run_mecab_detailed", wraps=pyopenjtalk.run_mecab_detailed
@@ -175,7 +196,9 @@ def test_middle_dot_comparison_passes_one_sentence_to_mecab() -> None:
 
     assert normalized == "犬、猫。" * sentence_count
     analyzed_texts = [call.args[0] for call in run_mecab_detailed.call_args_list]
-    assert "犬、猫。" in analyzed_texts
+    assert any(
+        text.strip() == f"犬、猫{sentence_end.strip()}" for text in analyzed_texts
+    )
     assert max(map(len, analyzed_texts)) <= len(sentence)
     assert sum(map(len, analyzed_texts)) <= 2 * len(sentence) * sentence_count
 
@@ -404,6 +427,9 @@ def test_subtraction_with_units_or_polynomial_variables(
         ("x² + x⁺¹", "エックスの2乗プラスエックスのプラス1乗"),
         ("x² + log(x)", "エックスの2乗プラスログ（x）"),
         ("x² + log（x）", "エックスの2乗プラスログ（x）"),
+        ("x² - 2x(x+1)", "エックスの2乗マイナス2エックス（xプラス1）"),
+        ("x² - x(x+1)", "エックスの2乗マイナスエックス（xプラス1）"),
+        ("x² - x²(x+1)", "エックスの2乗マイナスエックスの2乗（xプラス1）"),
         ("x² - x_i", "エックスの2乗-xアンダーバーi"),
     ],
 )
@@ -518,11 +544,14 @@ def test_normalizer_distinguishes_ellipsis_from_version_separator() -> None:
         ("R8.4.123", "アール8点4点123"),
         ("R8.4.12", "令和8年4月12日"),
         ("画面の比率は16:10", "画面の比率は十六タイ十"),
+        ("比率は16:10-16:12", "比率は十六タイ十から十六タイ十二"),
         ("配合比10:90", "配合比十タイ九十"),
         ("スコアは12:11", "スコアは十二タイ十一"),
         ("試合結果3-1", "試合結果三タイ一"),
         ("所要時間は12:11", "所要時間は12分十一秒"),
         ("所要時間は12:11-12:15", "所要時間は12分十一秒から12分十五秒"),
+        ("ラップは12:11-12:15", "ラップは12分十一秒から12分十五秒"),
+        ("記録は12:11", "記録は12分十一秒"),
         ("12:11-12:15", "十二時11分から十二時15分"),
         ("16:9", "十六タイ九"),
         ("12:11", "十二時11分"),
@@ -608,11 +637,26 @@ def test_normalizer_distinguishes_context(
     )
 
 
+@pytest.mark.parametrize("for_irodori", [False, True])
+def test_work_log_uses_clock_time_for_the_range(for_irodori: bool) -> None:
+    """勤務記録の開始時刻と終了時刻を時刻として読み、元の範囲を記録する。"""
+
+    result = normalize_text(
+        "勤務記録は09:00-17:00です。", for_irodori=for_irodori, return_details=True
+    )
+    assert result.analysis_text == "勤務記録は九時から十七時です。"
+    (detail,) = result.details
+    assert detail.original_text == "09:00-17:00"
+    assert detail.normalized_text == "九時から十七時"
+
+
 @pytest.mark.parametrize(
     ("text", "expected", "expected_irodori"),
     [
         ("Python 3.14t", "パイソン3.14ティー", "パイソン三点一四ティー"),
         ("+3.5%", "プラス3.5パーセント", "プラス三点五パーセント"),
+        ("静電容量は0.5F", "静電容量は0.5ファラド", "静電容量は零点五ファラド"),
+        ("受付は0.5F", "受付は0.5F", "受付は零点五F"),
     ],
 )
 def test_normalizer_preserves_decimal_value(
@@ -631,6 +675,7 @@ def test_normalizer_preserves_decimal_value(
         ("3mHzと3MHz", "サンミリヘルツトサンメガヘルツ"),
         ("三Mb", "サンメガビット"),
         ("5mm²/s", "ゴヘーホーミリメートルマイビョー"),
+        ("5kV·mΩ⁻¹", "ゴキロボルトマイミリオーム"),
         ("-$100", "マイナスヒャクドル"),
         ("電気容量は5F", "デンキヨーリョーワゴファラド"),
         ("1/2kg", "ニブンノイチキログラム"),
@@ -814,14 +859,17 @@ def test_normalizer_preserves_spoken_signs_groups_and_units(
     [
         ("", "x² - 2x - 1", "エックスの2乗マイナス2エックスマイナス1", ""),
         ("答えは", "x² - 2x - 1", "エックスの2乗マイナス2エックスマイナス1", "です"),
+        ("", "m² + 2m²", "エムの2乗プラス2エムの2乗", ""),
+        ("損益は", "△$500", "マイナス500ドル", ""),
+        ("損益は", "▲ €1,500", "マイナス1500ユーロ", ""),
         ("", "¥500〜", "500円から", "で買う"),
         ("", "500円〜", "500円から", "で買う"),
     ],
 )
-def test_normalizer_restores_complete_polynomial_and_price_range(
+def test_normalizer_restores_complete_polynomial_and_monetary_amount(
     prefix: str, original: str, normalized: str, suffix: str, for_irodori: bool
 ) -> None:
-    """変換した式や金額の下限を1区間として記録し、元の表記を復元する。"""
+    """変換した式や符号付きの金額、金額の下限を1区間として記録し、元の表記を復元する。"""
 
     text = prefix + original + suffix
     result = normalize_text(text, for_irodori=for_irodori, return_details=True)
@@ -843,6 +891,56 @@ def test_normalizer_restores_complete_polynomial_and_price_range(
         + result.text[detail.normalized_end :]
         == text
     )
+
+
+@pytest.mark.parametrize("for_irodori", [False, True])
+@pytest.mark.parametrize(
+    ("tail", "tail_reading"),
+    [
+        ("2e-3", "零点零零二"),
+        ("5 m²", "5平方メートル"),
+        ("5㎡", "5平方メートル"),
+        ("11/2", "11月2日"),
+    ],
+)
+def test_polynomial_details_keep_the_prefix_before_a_separate_quantity(
+    tail: str, tail_reading: str, for_irodori: bool
+) -> None:
+    """多項式の先頭2項と、その後ろの数量の読みと原文区間を保つ。"""
+
+    result = normalize_text(
+        f"x² - 2x + {tail}", for_irodori=for_irodori, return_details=True
+    )
+    polynomial_reading = "エックスの2乗マイナス2エックス"
+    assert (
+        result.text
+        == result.analysis_text
+        == polynomial_reading + "プラス" + tail_reading
+    )
+    first, *_ = result.details
+    assert first.original_text == "x² - 2x"
+    assert (
+        result.text[first.normalized_start : first.normalized_end] == polynomial_reading
+    )
+    assert tail in [
+        detail.original_text for detail in result.details + result.transliterations
+    ]
+
+
+@pytest.mark.parametrize("for_irodori", [False, True])
+def test_polynomial_details_restore_an_unbroken_slash_date(for_irodori: bool) -> None:
+    """冪乗に続く分子だけを記録すると、スラッシュ以降の原表記が失われる。"""
+
+    result = normalize_text("x² + 1/2", for_irodori=for_irodori, return_details=True)
+    assert "1/2" in [detail.original_text for detail in result.details]
+    restored = result.text
+    for detail in reversed(result.details):
+        restored = (
+            restored[: detail.normalized_start]
+            + detail.original_text
+            + restored[detail.normalized_end :]
+        )
+    assert restored == "x²+1/2"
 
 
 @pytest.mark.parametrize("for_irodori", [False, True])

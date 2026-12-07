@@ -182,11 +182,18 @@ __WEEKDAY_PATTERN = re.compile(
     r"\s*[（(]([月火水木金土日])[)）]"  # 全角/半角括弧で囲まれた曜日漢字
 )
 # ポートやパス無しのクエリ・フラグメントも含め、URL 全体を1区間にする
-## URL の末尾に続くピリオドは文末記号として残す
+## 末尾のピリオドやカンマは、閉じ引用符が直後に続く場合だけ URL に含める
+__URL_PORT = r":[0-9]{1,5}(?![0-9])"
+# URL 末尾の句読点を URL の一部として残すかを判定するための閉じ引用符・閉じ括弧の文字クラス
+__URL_CLOSING_QUOTE = r"""[」』"')）]"""
 __URL_PATTERN = re.compile(
-    r"(?<![a-zA-Z0-9])(?:(?i:https?://)(?P<authority>[-a-zA-Z0-9.]+(?::[0-9]{1,5}(?![0-9]))?)"
-    r"|(?i:www\.)(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,})"
-    r"(?:[/?#][-a-zA-Z0-9._~:/?#\[\]@!$&\'()*+,;=%]*)?(?<!\.)"
+    rf"(?<![a-zA-Z0-9])(?:(?i:https?://)(?P<authority>[-a-zA-Z0-9.]+(?:{__URL_PORT})?)"
+    rf"|(?i:www\.)(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{{2,}}(?:{__URL_PORT})?)"
+    # 引用や括弧が重なる場合も、末尾記号の直後にある最初の閉じ引用符で URL を区切る
+    rf"(?:[/?#](?:(?!(?<=[.,])[')](?={__URL_CLOSING_QUOTE}))"
+    r"[-a-zA-Z0-9._~:/?#\[\]@!$&'()*+,;=%])*)?"
+    rf"(?:[.,](?={__URL_CLOSING_QUOTE}))?"
+    rf"(?<![.,][')])(?:(?<![.,])|(?={__URL_CLOSING_QUOTE}))"
 )
 # メールアドレスを検出するパターン
 __EMAIL_PATTERN = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
@@ -270,13 +277,17 @@ __SYMBOLIC_MINUS_PATTERN = re.compile(
 # 英字の冪乗を含む多項式の加減算で、係数付きの英字1文字を単位ではなく変数として読む
 ## 項は、係数とキャレットまたは上付き数字の冪乗を伴ってよい英字1〜3文字の積 (「3a^2b」「4ac」「x²」) か、数字だけの定数項
 __POLYNOMIAL_VARIABLE = r"([A-Za-z])(?:\^([0-9]+)|([⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+))?"
-# 係数の直後も調べ、冪乗のない2文字以上の関数名を除外する
-__POLYNOMIAL_TERM = rf"(?:[0-9]*(?:{__POLYNOMIAL_VARIABLE}){{1,3}}|[0-9]+)"
+# 括弧が続く項でも、係数・冪乗のない2文字以上の関数名だけを除外する
+__POLYNOMIAL_TERM = (
+    rf"(?:(?![A-Za-z]{{2,}}[（(])[0-9]*(?:{__POLYNOMIAL_VARIABLE}){{1,3}}|[0-9]+)"
+)
+# 多項式の項をつなぐ加減算記号 (「+」「-」「‐」「−」) を検出するパターン
+__POLYNOMIAL_OPERATOR_PATTERN = re.compile(r"[ \t]*([-‐−+])[ \t]*")
 # 2項以上の加減算からなる多項式 (「x^2+2x+1」「3a^2b-4ac」など) を検出するパターン
 __POLYNOMIAL_EXPRESSION_PATTERN = re.compile(
     rf"(?<![A-Za-z0-9.^_]){__POLYNOMIAL_TERM}"
-    # 関数名や添字付き識別子の途中で項を切らず、後段の読み分けに渡す
-    rf"(?:[ \t]*[-‐−+][ \t]*{__POLYNOMIAL_TERM})+(?![A-Za-z0-9^_（(⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹])"
+    # 添字付き識別子の途中で項を切らず、後段の読み分けに渡す
+    rf"(?:{__POLYNOMIAL_OPERATOR_PATTERN.pattern}(?P<last_term>{__POLYNOMIAL_TERM}))+(?![A-Za-z0-9^_⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹])"
 )
 __NUMBER_MATH_PATTERN = re.compile(
     r"(\d+)\s*([+＋➕\-−－ー➖×✖⨯÷➗*＊])\s*(\d+)\s*=\s*(\d+)"
@@ -433,14 +444,19 @@ __CLOCK_TIME = r"(?:[01]?[0-9]|2[0-7]):[0-5][0-9](?::[0-5][0-9])?"
 __CLOCK_TIME_RANGE_PATTERN = re.compile(
     rf"(?<![\d:])(?P<start>{__CLOCK_TIME})[ \t]*[-−][ \t]*(?P<end>{__CLOCK_TIME})(?![\d:]|\.\d)"
 )
+# 見出し語の直後に付く助詞・コロン・空白を表すパターン断片
+__COLON_LABEL_END = r"(?:は|が|を|の|で|[:：])?[ \t\u3000]*$"
 # コロン表記を時刻ではなく比率やスコアとして読む見出し (「画面比:」「スコアは」など) を判定するパターン
 __COLON_RATIO_CONTEXT = re.compile(
-    r"(?:比率|縦横比|画面比|配合比|混合比|縮尺|[縦横]?比|スコア|得点|試合結果)(?:は|が|を|の|で|[:：])?[ \t\u3000]*$"
+    rf"(?:比率|縦横比|画面比|配合比|混合比|縮尺|[縦横]?比|スコア|得点|試合結果){__COLON_LABEL_END}"
 )
+# 経過時間を指す見出しだけを手掛かりにし、「記録」は「自己ベストの記録」「タイム記録」のように経過時間の見出しに続くときだけ含める
+## 「入退室記録」「勤務記録」のように単独の「記録」は時刻の記録にも使うので、時刻として読む
+__ELAPSED_LABEL = r"経過時間|所要時間|タイム|ラップ|再生位置"
 # コロン2項の表記を経過時間 (分・秒) として読む前置見出し (「経過時間は」「タイム:」など) を判定するパターン
-__ELAPSED_CONTEXT = re.compile(
-    r"(?:経過時間|所要時間|タイム|記録|再生位置)(?:は|が|を|の|で|[:：])?[ \t\u3000]*$"
-)
+__ELAPSED_CONTEXT = re.compile(rf"(?:{__ELAPSED_LABEL}|記録){__COLON_LABEL_END}")
+# 時刻の範囲にも使う「記録」は、単独のコロン表記でだけ経過時間の手がかりにする
+__ELAPSED_RANGE_CONTEXT = re.compile(rf"(?:{__ELAPSED_LABEL}){__COLON_LABEL_END}")
 # 見出しの直後にハイフンでつないだ得点表記 (「スコア 3-2」「セットカウント2-1」など) を検出し、「タイ」で読むパターン
 __HYPHENATED_SCORE_PATTERN = re.compile(
     r"(?P<label>(?:スコア|得点|試合結果|対戦結果|セットカウント)(?:は|が|を|の|で|[:：])?[ \t\u3000]*)"
@@ -1124,6 +1140,10 @@ __FLOOR_PATTERN = re.compile(
     r"(?P<building>[A-Z]{2,}?)?(?P<basement>B)?(?P<floor>[0-9]{1,3})F"
     r"(?![A-Za-z0-9])"  # 後に英数字がないこと
 )
+# 小数の静電容量表記 (「0.1F」など) を検出し、見出し文脈があるときだけファラドとして読むパターン
+__DECIMAL_CAPACITANCE_PATTERN = re.compile(
+    r"(?<![A-Za-z0-9.])(?P<value>[0-9]+\.[0-9]+)F(?![A-Za-z0-9])"
+)
 # 静電容量の文脈 (「静電容量は」「コンデンサ:」など) を判定する前置パターン
 __CAPACITANCE_CONTEXT = re.compile(
     r"(?:静電容量|電気容量|容量|コンデンサ[ー]?|キャパシタ[ー]?)(?:は|が|の|を|[:：])?[ \t\u3000]*$"
@@ -1327,12 +1347,12 @@ __UNIT_COMPATIBILITY_TABLE = str.maketrans(
 )
 # 中黒で連結した単位の負の1乗は、数量あたりの値として「マイ」を付けて読む
 ## 英単語や型番内へ広げず、既知の単位だけが連続する表記を対象にする
+__RECIPROCAL_DENOMINATOR_PATTERN = re.compile(
+    rf"[・⋅·]({__UNIT_SYMBOL}|min)(?:\^?[-−－]1|⁻¹)"
+)
 __RECIPROCAL_COMPOUND_UNIT_PATTERN = re.compile(
-    r"(?<![A-Za-z])(?P<number>[0-9]+(?:\.[0-9]+)?\s*)?(?P<unit>"
-    + "|".join(re.escape(unit) for unit in (*__UNIT_MAP, "min"))
-    + r")(?P<denominators>(?:[・⋅·](?:"
-    + "|".join(re.escape(unit) for unit in (*__UNIT_MAP, "min"))
-    + r")(?:\^?[-−－]1|⁻¹))+)(?![A-Za-z0-9]|\.[0-9])"
+    rf"(?<![A-Za-z])(?P<number>[0-9]+(?:\.[0-9]+)?\s*)?(?P<unit>{__UNIT_SYMBOL}|min)"
+    rf"(?P<denominators>(?:{__RECIPROCAL_DENOMINATOR_PATTERN.pattern})+)(?![A-Za-z0-9]|\.[0-9])"
 )
 # `1h25m23s` のような連続時間表記を検出する
 ## 単独の `50m` はメートルとして残すため、時間単位が2つ以上連続する場合だけマッチする
@@ -1614,6 +1634,10 @@ __TITLE_PREFIXED_WORD_PATTERN = re.compile(
 # NFKC 前の互換単位記号付き数量 (「10㎡」「5㎧」など) を詳細区間の候補として検出するパターン
 __UNIT_COMPATIBILITY_DETAIL_PATTERN = re.compile(
     r"[0-9]+(?:\.[0-9]+)?[㎧㎨㎟㎠㎡㎢㎣㎤㎥㎦]"
+)
+# 詳細の原文座標でも、NFKC 前の「㎡」などを含む数量の終端まで照合する
+__POLYNOMIAL_UNIT_PATTERN = re.compile(
+    rf"{__UNIT_PATTERN.pattern}|(?<![A-Za-z0-9.]){__UNIT_COMPATIBILITY_DETAIL_PATTERN.pattern}"
 )
 # 勝敗・得点・回数のゼロ (「一対〇」「一勝〇敗」「〇回」など) を伏せ字の「マル」ではなく「ゼロ」として読むパターン
 ## 「回路」「回収」「回答」などの熟語に続く「回」と、連続する伏せ字の「〇〇」は除外する
@@ -2054,17 +2078,22 @@ def __normalize_kanji_and_separators(text: str, *, is_acceptance_list: bool) -> 
         r"(?m)^([ \t\u3000]*)[○◯](?=[一二三四五六七八九][一-龯])"
         r"(?![一二三四五六七八九][一二三四五六七八九十百千万億兆])"
     )
-    # 可否一覧の白丸は、後ろの空白の有無にかかわらず判定として読む
-    if is_acceptance_list is False:
-        text = re.sub(
-            r"(?m)^[ \t\u3000]*[○◯][ \t\u3000]+(?=[ぁ-んァ-ヿ一-龯])",
-            "",
-            text,
-        )
-        text = re.sub(compact_bullet_pattern, "", text)
-    else:
-        # 「○一般」の白丸は、後続の漢数字とつながって桁読みになる前に「マル」と読む
-        text = re.sub(compact_bullet_pattern, r"\1マル", text)
+    # 空行で区切られた可否一覧の中だけ、行頭の白丸を判定として読む
+    blocks = re.split(r"(\n\s*\n)", text)
+    for index in range(0, len(blocks), 2):
+        block = blocks[index]
+        if is_acceptance_list or has_acceptance_list_context(block):
+            # 「○一般」の白丸は、後続の漢数字とつながって桁読みになる前に「マル」と読む
+            blocks[index] = re.sub(compact_bullet_pattern, r"\1マル", block)
+        else:
+            # 通常の箇条書きから行頭の白丸を除く
+            block = re.sub(
+                r"(?m)^[ \t\u3000]*[○◯][ \t\u3000]+(?=[ぁ-んァ-ヿ一-龯])",
+                "",
+                block,
+            )
+            blocks[index] = re.sub(compact_bullet_pattern, "", block)
+    text = "".join(blocks)
 
     # 1. ゼロの表記揺れ文字を〇（U+3007 IDEOGRAPHIC NUMBER ZERO）に正規化する
     # ○ (U+25CB), ◯ (U+25EF), ⭕ (U+2B55), ⚪ (U+26AA) 等の丸系 Unicode 文字が
@@ -2223,7 +2252,7 @@ def normalize_text(
         for_irodori (bool): Irodori-TTS 向けの正規化ルールを適用するかどうか。
             True のときはテキストエンコーダー入力用に、句読点・括弧・疑問符等を
             全角役物 (、。！？「」… 等) に変換し、通常の日本語文章に近い形にする。
-        is_acceptance_list (bool): 可否一覧を行ごとに正規化する場合に、本文全体から判定した文脈を渡す
+        is_acceptance_list (bool): 可否一覧を行ごとに正規化する場合に、その行が属する一覧の文脈を渡す
         return_details (bool): 発話内容を置換した区間の由来も返すかどうか
         return_analysis_text (bool): pyopenjtalk の形態素解析に渡す解析用テキストも返すかどうか
             解析用テキストは句読点を「、」「。」に戻し、括弧と辞書照合に必要な中黒も残す
@@ -2345,9 +2374,7 @@ def normalize_text(
     # __replace_symbols() より前に実行する必要がある（さもなければ __replace_symbols() 内の
     # 指数変換 (num2words) が生成した漢数字（零点零零零零零一二三の「一二三」等）まで
     # 半角数字に変換されてしまう）
-    text = __normalize_kanji_and_separators(
-        text, is_acceptance_list=is_acceptance_list or has_acceptance_list_context(text)
-    )
+    text = __normalize_kanji_and_separators(text, is_acceptance_list=is_acceptance_list)
 
     # 電話番号の前の独立した「問　03・5436・9600」は「問」を「トイ」へ変換し、問い合わせ見出しの読みを固定
     text = re.sub(
@@ -2402,9 +2429,10 @@ def normalize_text(
 
     # 複合単位の指数を、マイナス記号の変換や英語の読み替えより先に解釈する
     def convert_reciprocal_compound_unit(match: re.Match[str]) -> str:
+        # 複合単位の照合と同じパターンで「mΩ」などの単位記号全体を取り出す
         units = [
             match.group("unit"),
-            *re.findall(r"[・⋅·]([A-Za-z0-9μ]+)", match.group("denominators")),
+            *__RECIPROCAL_DENOMINATOR_PATTERN.findall(match.group("denominators")),
         ]
         # 「毎分」が接尾辞の「ゴト」と「ブン」に分かれるのを避け、単位の読みを明示する
         return (match.group("number") or "") + "マイ".join(
@@ -2664,7 +2692,10 @@ def normalize_text(
             # 中黒を含む文だけを切り出し、置換前後の解析を文内の座標で比較する
             positions = iter(word_positions)
             position = next(positions, len(res))
-            for sentence in re.finditer(r"[^。！？!?\n\r]+[。！？!?\n\r]?", res):
+            # 小数や版番号に含まれるピリオドは文内に保つ
+            for sentence in re.finditer(
+                r"[^\r\n]+?(?:[。！？!?]|\.(?![A-Za-z0-9])|(?=[\r\n]|$))", res
+            ):
                 if position >= sentence.end():
                     continue
                 sentence_text = sentence.group()
@@ -2951,6 +2982,15 @@ def __collect_normalization_details(
         for match in __FLOOR_OR_CAPACITANCE_RANGE_PATTERN.finditer(search_text)
     )
 
+    # 小数の F は、静電容量の見出しがある場合に数値と単位をまとめて記録する
+    for match in __DECIMAL_CAPACITANCE_PATTERN.finditer(search_text):
+        if __CAPACITANCE_CONTEXT.search(search_text, 0, match.start()) is not None:
+            start, end = match.span()
+            candidates.append((start, end, "unit", 16))
+            contextual_readings[start, end] = normalize_text(
+                f"{match['value']}ファラド", for_irodori=for_irodori
+            )
+
     # 数字まで含めて、会計の負号と符号付きの割合・金額を一つの区間にする
     for match in __ACCOUNTING_SIGN_PATTERN.finditer(search_text):
         magnitude = __CURRENCY_MAGNITUDE_PATTERN.match(search_text, match.end())
@@ -2962,6 +3002,7 @@ def __collect_normalization_details(
             )
             continue
         amount = re.match(
+            rf"(?:{__CURRENCY_PREFIX}[ \t]*)?"
             r"[0-9]+(?:,[0-9]{3})*(?:\.[0-9]+)?(?:%|[万億兆]?[円ドル])?",
             search_text[match.end() :],
         )
@@ -2986,10 +3027,10 @@ def __collect_normalization_details(
     )
 
     # 多項式は個々の冪乗より先に式全体を記録し、演算子と係数も元の表記へ戻す
-    candidates.extend(
-        (match.start(), match.end(), "number", 25)
-        for match in __find_polynomial_expressions(search_text)
-    )
+    polynomial_spans = {
+        match.span() for match in __find_polynomial_expressions(search_text)
+    }
+    candidates.extend((start, end, "number", 25) for start, end in polynomial_spans)
 
     # 「Ⅱ‐四十二」「Ⅱ‐1.1」「Ⅱ‐1〜3」「Ⅱ‐1/128」は後続の数値まで含めて再変換し、区切りの「の」も区間情報へ記録
     for match in __ROMAN_NUMERAL_PATTERN.finditer(search_text):
@@ -3169,9 +3210,15 @@ def __collect_normalization_details(
         original_fragment = original_text[start:end]
         normalized_fragment = contextual_readings.get((start, end))
         if normalized_fragment is None:
-            normalized_fragment = normalize_text(
-                original_fragment, for_irodori=for_irodori
-            )
+            # 引用内の URL は閉じ括弧まで添えて変換し、末尾のピリオドやカンマを URL の読みへ含める
+            if category == "url" and search_text[end - 1] in ".,":
+                normalized_fragment = normalize_text(
+                    original_fragment + "」", for_irodori=for_irodori
+                ).removesuffix("」" if for_irodori else "'")
+            else:
+                normalized_fragment = normalize_text(
+                    original_fragment, for_irodori=for_irodori
+                )
         # 表記が変わらない候補は出力位置の計算を省く
         if normalized_fragment == original_fragment and not (
             __CLI_OPTION_PATTERN.fullmatch(search_text[start:end]) is not None
@@ -3266,9 +3313,13 @@ def __collect_normalization_details(
 
         # 上付き指数を含む単位は、原表記をコアへ戻すと句点と同じ形態素にまとめられる
         ## 発音の転写を残し、入力にない文末句点を除外して原文の座標を保つ
-        if for_irodori is True and any(
-            re.search(r"[²³]", match.group()) is not None
-            for match in __UNIT_PATTERN.finditer(search_text, start, end)
+        if (
+            for_irodori is True
+            and (start, end) not in polynomial_spans
+            and any(
+                re.search(r"[²³]", match.group()) is not None
+                for match in __UNIT_PATTERN.finditer(search_text, start, end)
+            )
         ):
             category = "transliteration"
 
@@ -3368,19 +3419,11 @@ def __find_polynomial_expressions(text: str) -> Iterator[re.Match[str]]:
     """
 
     # 数量・単位と指数表記の区間を、式の出現順に走査する
-    units = __UNIT_PATTERN.finditer(text)
+    units = __POLYNOMIAL_UNIT_PATTERN.finditer(text)
     exponents = __EXPONENT_PATTERN.finditer(text)
     unit: re.Match[str] | None = None
     exponent: re.Match[str] | None = None
     for match in __POLYNOMIAL_EXPRESSION_PATTERN.finditer(text):
-        # 面積・体積などの単位と区別できる冪乗を含む式を対象にする
-        if not any(
-            re.search(r"[A-Za-z](?:\^|[⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹])", term) is not None
-            and __UNIT_PATTERN.fullmatch(term) is None
-            for term in re.split(r"[ \t]*[-‐−+][ \t]*", match.group())
-        ):
-            continue
-
         # 単位と同じ字を使う変数項は読めるようにし、数量や複合単位を途中で切る候補は後段に渡す
         start, end = match.span()
         if unit is None or unit.end() <= start:
@@ -3389,15 +3432,46 @@ def __find_polynomial_expressions(text: str) -> Iterator[re.Match[str]]:
             continue
         while unit is not None and unit.end() <= end:
             unit = next(units, None)
+        valid_end = end
         if unit is not None and unit.start() < end < unit.end():
-            continue
+            valid_end = unit.start()
 
         # 指数の符号を加減算記号として消費せず、数値全体を指数表記の変換に渡す
         if exponent is None or exponent.end() <= start:
             exponent = next(
                 (exponent for exponent in exponents if exponent.end() > start), None
             )
-        if exponent is None or exponent.start() >= end:
+        if exponent is not None and exponent.start() < end:
+            valid_end = min(valid_end, exponent.start())
+
+        # 分数や日付の分子に続くスラッシュは、数の変換を行う後段へ渡す
+        if (
+            match["last_term"].isdigit()
+            and text[end : end + 1] in ("/", "／")
+            and text[end + 1 : end + 2].isdigit()
+        ):
+            valid_end = min(valid_end, match.start("last_term"))
+
+        # 指数表記や数量・単位に重なる項は、直前の演算子から後段へ渡す
+        if valid_end < end:
+            operators = list(
+                __POLYNOMIAL_OPERATOR_PATTERN.finditer(text, start, valid_end)
+            )
+            if not operators:
+                continue
+            prefix = __POLYNOMIAL_EXPRESSION_PATTERN.fullmatch(
+                text, start, operators[-1].start()
+            )
+            if prefix is None:
+                continue
+            match = prefix
+
+        # 面積・体積などの単位と区別できる冪乗を含む式を対象にする
+        if any(
+            re.search(r"[A-Za-z](?:\^|[⁺⁻⁰¹²³⁴⁵⁶⁷⁸⁹])", term) is not None
+            and __UNIT_PATTERN.fullmatch(term) is None
+            for term in re.split(r"[ \t]*[-‐−+][ \t]*", match.group())
+        ):
             yield match
 
 
@@ -3444,6 +3518,8 @@ def __replace_symbols(
     # URL のホスト・パス・クエリに含まれる記号と IPv4 アドレス・パーセント符号化を読みへ展開する
     def convert_url_symbols(match: re.Match[str]) -> str:
         url = match["url"]
+        # URL 内にある末尾のカンマを、読みの区切りとして追加するカンマと区別する
+        has_trailing_comma = url.endswith(",")
         # URL のホストとポートは、パスの数字を CIDR と混同せずに読む
         authority = __IPV4_ADDRESS_PATTERN.fullmatch(match["authority"] or "")
         if authority is not None:
@@ -3486,7 +3562,7 @@ def __replace_symbols(
             url,
         )
         url = url.replace("%", "パーセント")
-        return url.rstrip(",").replace(",,", ",")
+        return url.rstrip(",").replace(",,", ",") + ("," if has_trailing_comma else "")
 
     # メールアドレスに含まれる記号を読みへ展開する
     def convert_email_symbols(match: re.Match[str]) -> str:
@@ -4098,8 +4174,7 @@ def __replace_symbols(
     for match in __find_polynomial_expressions(text):
         polynomial_parts.append(text[previous_end : match.start()])
         # 加減算の記号を読みへ置き換える
-        expression = re.sub(
-            r"[ \t]*([-‐−+])[ \t]*",
+        expression = __POLYNOMIAL_OPERATOR_PATTERN.sub(
             lambda operator: "プラス" if operator[1] == "+" else "マイナス",
             match[0],
         )
@@ -4298,14 +4373,17 @@ def __replace_symbols(
         # 得点や比の明示を優先し、2項の経過時間では左を分、右を秒として読む
         context_end = match.start() if range_start is None else range_start
         is_ratio = (
-            range_start is None
-            and __COLON_RATIO_CONTEXT.search(match.string, 0, context_end) is not None
+            __COLON_RATIO_CONTEXT.search(match.string, 0, context_end) is not None
+        )
+        # 範囲の両端は同じ見出しを使い、経過時間を明示する語があれば分と秒で読む
+        elapsed_context = (
+            __ELAPSED_CONTEXT if range_start is None else __ELAPSED_RANGE_CONTEXT
         )
         if (
             is_ratio is False
             and seconds is None
             and minutes <= 59
-            and __ELAPSED_CONTEXT.search(match.string, 0, context_end) is not None
+            and elapsed_context.search(match.string, 0, context_end) is not None
         ):
             return f"{hours}分{format_timestamp_seconds(minutes, None)}"
         is_time = (
@@ -5119,6 +5197,15 @@ def __normalize_phone_postal_address_floor(text: str) -> str:
         return f"{building}{floor_number}階"
 
     text = __FLOOR_PATTERN.sub(convert_floor, text)
+    # 静電容量の見出しに続く小数の F をファラドとして読む
+    text = __DECIMAL_CAPACITANCE_PATTERN.sub(
+        lambda match: (
+            f"{match['value']}ファラド"
+            if __CAPACITANCE_CONTEXT.search(match.string, 0, match.start()) is not None
+            else match.group()
+        ),
+        text,
+    )
 
     # 7. ハイフンなし電話番号を処理する
     # 住所・郵便番号の処理後に実行する（住所内の数字列を誤検出しないようにするため）

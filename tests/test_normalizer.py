@@ -1940,6 +1940,79 @@ def test_url_leaves_sentence_period_outside_reading(
     assert result.text == detail.normalized_text + period
 
 
+@pytest.mark.parametrize("for_irodori", [False, True])
+def test_www_url_includes_port_and_path(for_irodori: bool) -> None:
+    """ポートとパスを URL の中で読み、1つの区間として復元できる。"""
+
+    url = "www.example.com:8443/docs"
+    result = normalize_text(url, for_irodori=for_irodori, return_details=True)
+    (detail,) = result.details
+    assert detail.category == "url"
+    assert detail.original_text == url
+    assert detail.normalized_text == result.text
+    assert "コロン8443" in result.text
+    assert "スラッシュ" in result.text
+
+
+@pytest.mark.parametrize("for_irodori", [False, True])
+@pytest.mark.parametrize("url", ["https://example.com", "https://example.com/a,b"])
+def test_url_leaves_the_following_clause_comma_outside(
+    url: str, for_irodori: bool
+) -> None:
+    """パス内部のカンマを保ち、節の区切りは URL の直後に残す。"""
+
+    result = normalize_text(
+        url + ", 詳細は", for_irodori=for_irodori, return_details=True
+    )
+    comma = "、" if for_irodori else ","
+    (detail,) = result.details
+    assert detail.category == "url"
+    assert detail.original_text == url
+    if "/a,b" in url:
+        assert detail.normalized_text.endswith(f"a{comma}b")
+    assert result.text == detail.normalized_text + comma + "詳細は"
+
+
+@pytest.mark.parametrize("for_irodori", [False, True])
+@pytest.mark.parametrize(
+    ("opening", "closing"),
+    [
+        ("「", "」"),
+        ("『", "』"),
+        ('"', '"'),
+        ("'", "'"),
+        ("(", ")"),
+        ("（", "）"),
+        ("（'", "'）"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("ending", "reading"), [("Mr.", "ミスタードット"), ("a,b,", "a,b,")]
+)
+def test_quoted_url_includes_its_trailing_punctuation(
+    opening: str, closing: str, ending: str, reading: str, for_irodori: bool
+) -> None:
+    """閉じ引用符の手前にあるピリオドやカンマを URL の区間に含める。"""
+
+    url = f"https://example.com/?q={ending}"
+    result = normalize_text(
+        f"{opening}{url}{closing}を開く",
+        for_irodori=for_irodori,
+        return_details=True,
+    )
+    (detail,) = result.details
+    assert detail.category == "url"
+    assert detail.original_text == url
+    assert detail.normalized_text.endswith(
+        reading.replace(",", "、") if for_irodori else reading
+    )
+    assert (
+        result.text[detail.normalized_start : detail.normalized_end]
+        == detail.normalized_text
+    )
+    assert result.text[detail.normalized_end + len(closing) :] == "を開く"
+
+
 def test_normalize_text_divider_blocks():
     """
     装飾や境界線として用いられる連続記号ブロックが、句点へ畳み込まれて適切に区切られることを確認する。
