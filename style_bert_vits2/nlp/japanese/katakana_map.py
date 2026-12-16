@@ -119893,6 +119893,7 @@ KATAKANA_MAP = {
     "reiswig": "ライスウィグ",
     "reisz": "ライツ",
     "reit": "ライト",
+    "REIT": "リート",
     "reita": "レイタ",
     "reitan": "レイタン",
     "reitano": "レイタノ",
