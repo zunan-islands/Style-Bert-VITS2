@@ -1640,9 +1640,10 @@ __CORE_DICTIONARY_ALPHANUMERIC_WORD_PATTERN = re.compile(
 __IDENTIFIER_UNDERSCORE_PATTERN = re.compile(
     r"(?<![A-Za-z0-9_./\\])[a-z][a-z0-9]*(?:_[a-z][a-z0-9]*)+(?![A-Za-z0-9_./\\])"
 )
-# 大文字1文字どうしをハイフンまたはピリオドでつないだ記号 (「F-X」「A.B」など) を検出し、英字と記号を発音するパターン
+# 大文字1文字同士をハイフンまたはピリオドでつないだ2文字の記号 (「F-X」「A.B」など) を検出し、英字と記号を発音するパターン
+## 前後にピリオドが続く「E.T.A.」「F.T.」のような人名のイニシャル列は、途中で区切らず、通常の略語読みの処理へ渡す
 __INITIAL_PAIR_IDENTIFIER_PATTERN = re.compile(
-    r"(?<![A-Za-z0-9])([A-Z])([-\.])([A-Z])(?![A-Za-z0-9])"
+    r"(?<![A-Za-z0-9.])([A-Z])([-\.])([A-Z])(?![A-Za-z0-9.])"
 )
 # 設定ファイル名など既知の拡張子付きファイル名 (「config.json」「pyproject.toml」など) を検出し、「ドット」で区切って読むパターン
 __DOTTED_IDENTIFIER_PATTERN = re.compile(
@@ -5923,21 +5924,6 @@ def __convert_english_to_katakana(text: str) -> str:
             # ローマ字と同じつづりの2文字の略語は、英字のまま文中の読みを決める
             if word in {"SA", "LA"}:
                 return word
-            # 単語として読まれる大文字列は、小文字の読みと異なる辞書登録があれば元表記を優先する
-            if (
-                len(word) >= 3
-                and word.isascii() is True
-                and word.isalpha() is True
-                and word.isupper() is True
-                and __should_transliterated_word_by_ngram(word) is True
-            ):
-                _, morphs = pyopenjtalk.run_mecab_detailed(word)
-                if (
-                    len(morphs) == 1
-                    and morphs[0]["is_unknown"] is False
-                    and morphs[0]["features"][8] != katakana_word
-                ):
-                    return word
             return katakana_word
 
         # 2. 末尾のピリオドを除去して再試行

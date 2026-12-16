@@ -1491,3 +1491,26 @@ def test_acceptance_list_ignores_prose_containing_kahi() -> None:
         return_details=True,
     )
     assert [d.original_text for d in quoted_url.details] == ["https://example.com"]
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_fragment"),
+    [
+        ("E.T.A.ホフマン", "ETA.ホフマン"),
+        ("F.T.フレーリヒ", "FT.フレーリヒ"),
+        ("A-BとA.B", "エーハイフンビーとエードットビー"),
+        ("THE TAP SHOW", "ザタップショー"),
+        ("PISA型読解力", "ピサ型読解力"),
+        ("VANを着はじめた", "バンを着はじめた"),
+        ("キャンプとBBQ", "キャンプとバーベキュー"),
+        ("UFOを見た", "ユーフォーを見た"),
+        ("REITを買う", "リートを買う"),
+        ("VISAカード", "ビザカード"),
+    ],
+)
+def test_normalizer_preserves_initials_and_uppercase_katakana_words(
+    text: str, expected_fragment: str
+) -> None:
+    """3文字以上の人名イニシャルは途中で区切らず、大文字の英単語はカタカナ辞書の読みのまま維持する。"""
+
+    assert expected_fragment in normalize_text(text)
