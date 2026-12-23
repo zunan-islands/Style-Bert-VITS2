@@ -36,9 +36,11 @@ from style_bert_vits2.nlp.symbols import (
 
 
 # __init__.py は配下のモジュールをインポートした時点で実行される
-# PyTorch のインポートは重いので、型チェック時以外はインポートしない
+# PyTorch や ONNX Runtime のインポートは重いので、型チェック時以外はインポートしない
 if TYPE_CHECKING:
     import torch
+
+    from style_bert_vits2.utils import ONNXProvider
 
 
 __symbol_to_id = {s: i for i, s in enumerate(SYMBOLS)}
@@ -113,7 +115,7 @@ def extract_bert_feature_onnx(
     text: str,
     word2ph: list[int],
     language: Languages,
-    onnx_providers: Sequence[str | tuple[str, dict[str, Any]]],
+    onnx_providers: Sequence[ONNXProvider],
     *,
     assist_text: str | None = None,
     assist_text_weight: float = 0.7,
@@ -127,7 +129,7 @@ def extract_bert_feature_onnx(
         text (str): テキスト
         word2ph (list[int]): 元のテキストの各文字に音素が何個割り当てられるかを表すリスト
         language (Languages): テキストの言語
-        onnx_providers (list[str]): ONNX 推論で利用する ExecutionProvider (CPUExecutionProvider, CUDAExecutionProvider など)
+        onnx_providers (Sequence[ONNXProvider]): ONNX Runtime の Execution Provider 名、または `(名前, 設定辞書)` のタプルを優先順に並べたシーケンス
         assist_text (str | None, optional): 補助テキスト (デフォルト: None)
         assist_text_weight (float, optional): 補助テキストの重み (デフォルト: 0.7)
         sep_text (list[str] | None, optional): 単語単位の単語のリスト (デフォルト: None)

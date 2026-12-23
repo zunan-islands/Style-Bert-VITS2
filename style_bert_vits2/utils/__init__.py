@@ -74,7 +74,7 @@ def get_onnx_device_options(
 
     Args:
         onnx_session (onnxruntime.InferenceSession): 初期化済みの ONNX セッション
-        onnx_providers (Sequence[ONNXProvider]): ExecutionProvider のリスト
+        onnx_providers (Sequence[ONNXProvider]): ONNX Runtime の Execution Provider 名、または `(名前, 設定辞書)` のタプルを優先順に並べたシーケンス
 
     Returns:
         tuple[str, int, Any]: 入力テンソルの転送に使用するデバイス種別, デバイス ID, 実行オプション

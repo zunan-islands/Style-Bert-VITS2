@@ -14,7 +14,7 @@ from style_bert_vits2.nlp import (
     cleaned_text_to_sequence,
     extract_bert_feature_onnx,
 )
-from style_bert_vits2.utils import get_onnx_device_options
+from style_bert_vits2.utils import ONNXProvider, get_onnx_device_options
 
 
 class TokenDurationsResult(BaseModel):
@@ -52,7 +52,7 @@ def get_text_onnx(
     text: str,
     language_str: Languages,
     hps: HyperParameters,
-    onnx_providers: Sequence[str | tuple[str, dict[str, Any]]],
+    onnx_providers: Sequence[ONNXProvider],
     assist_text: str | None = None,
     assist_text_weight: float = 0.7,
     given_phone: list[str] | None = None,
@@ -139,7 +139,7 @@ def infer_onnx(
     language: Languages,
     hps: HyperParameters,
     onnx_session: onnxruntime.InferenceSession,
-    onnx_providers: Sequence[str | tuple[str, dict[str, Any]]],
+    onnx_providers: Sequence[ONNXProvider],
     skip_start: bool = False,
     skip_end: bool = False,
     assist_text: str | None = None,

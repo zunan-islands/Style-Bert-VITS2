@@ -10,7 +10,7 @@ from numpy.typing import NDArray
 from style_bert_vits2.constants import Languages
 from style_bert_vits2.nlp import bert_models, onnx_bert_models
 from style_bert_vits2.nlp.japanese.g2p import text_to_sep_kata
-from style_bert_vits2.utils import get_onnx_device_options
+from style_bert_vits2.utils import ONNXProvider, get_onnx_device_options
 
 
 if TYPE_CHECKING:
@@ -103,7 +103,7 @@ def extract_bert_feature(
 def extract_bert_feature_onnx(
     text: str,
     word2ph: list[int],
-    onnx_providers: Sequence[str | tuple[str, dict[str, Any]]],
+    onnx_providers: Sequence[ONNXProvider],
     *,
     assist_text: str | None = None,
     assist_text_weight: float = 0.7,
@@ -116,7 +116,7 @@ def extract_bert_feature_onnx(
     Args:
         text (str): 日本語のテキスト
         word2ph (list[int]): 元のテキストの各文字に音素が何個割り当てられるかを表すリスト
-        onnx_providers (list[str]): ONNX 推論で利用する ExecutionProvider (CPUExecutionProvider, CUDAExecutionProvider など)
+        onnx_providers (Sequence[ONNXProvider]): ONNX Runtime の Execution Provider 名、または `(名前, 設定辞書)` のタプルを優先順に並べたシーケンス
         assist_text (str | None, optional): 補助テキスト (デフォルト: None)
         assist_text_weight (float, optional): 補助テキストの重み (デフォルト: 0.7)
         sep_text (list[str] | None, optional): 単語単位の単語のリスト (デフォルト: None)
