@@ -84,6 +84,10 @@ class TTSModel:
         Style-Bert-VITS2 の音声合成モデルを初期化する。
         この時点ではモデルはロードされていない (明示的にロードしたい場合は model.load() を呼び出す)。
 
+        ONNX 推論の設定は、このインスタンスの音声合成モデルだけに適用される。
+        BERT モデルは複数の音声合成モデルで共有されるため、スレッド数などを指定したい場合は、
+        音声合成の前に onnx_bert_models.load_model() にも同じ設定を渡してロードしておく必要がある (自動でロードされる場合は onnx_providers だけが引き継がれる)。
+
         Args:
             model_path (Path): モデル (.safetensors / .onnx) のパス
             config_path (Path | HyperParameters): ハイパーパラメータ (config.json) のパス (直接 HyperParameters を指定することも可能)
