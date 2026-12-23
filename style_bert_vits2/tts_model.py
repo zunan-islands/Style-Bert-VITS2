@@ -28,6 +28,11 @@ from style_bert_vits2.constants import (
 from style_bert_vits2.logging import logger
 from style_bert_vits2.models.hyper_parameters import HyperParameters
 from style_bert_vits2.models.infer_onnx import TokenDurationsResult
+from style_bert_vits2.utils import (
+    ONNXProvider,
+    torch_device_to_onnx_providers,
+    verify_onnx_session_provider,
+)
 from style_bert_vits2.voice import adjust_voice
 
 
@@ -68,10 +73,13 @@ class TTSModel:
         style_vec_path: Path | NDArray[Any],
         *,
         device: str = "cpu",
-        onnx_providers: Sequence[str | tuple[str, dict[str, Any]]] = [("CPUExecutionProvider", {"arena_extend_strategy": "kSameAsRequested"})],
+        onnx_providers: Sequence[ONNXProvider] | None = None,
+        allow_provider_fallback: bool = True,
         cpu_num_threads: int | None = None,
+        enable_cpu_mem_arena: bool | None = None,
+        onnx_session_options: Any | None = None,
         use_fp16: bool = False,
-    ) -> None:  # fmt: skip
+    ) -> None:
         """
         Style-Bert-VITS2 の音声合成モデルを初期化する。
         この時点ではモデルはロードされていない (明示的にロードしたい場合は model.load() を呼び出す)。
@@ -81,15 +89,33 @@ class TTSModel:
             config_path (Path | HyperParameters): ハイパーパラメータ (config.json) のパス (直接 HyperParameters を指定することも可能)
             style_vec_path (Path | NDArray[Any]): スタイルベクトル (style_vectors.npy) のパス (直接 NDArray を指定することも可能)
             device (str): PyTorch 推論での音声合成時に利用するデバイス (cpu, cuda, mps など)
-            onnx_providers (list[str | tuple[str, dict[str, Any]]]): ONNX 推論で利用する ExecutionProvider (CPUExecutionProvider, CUDAExecutionProvider など)
-            cpu_num_threads (int | None): ONNX 推論で 1 つの演算に使う CPU スレッド数 (指定しない場合は ONNX Runtime の既定値が利用される)
+            onnx_providers (Sequence[ONNXProvider] | None): ONNX Runtime の Execution Provider 名、または `(名前, 設定辞書)` のタプルを優先順に並べたシーケンス。
+                省略した場合は `CPUExecutionProvider` を利用する
+            allow_provider_fallback (bool): 最優先の Execution Provider で初期化や推論に失敗した際、後続プロバイダへのフォールバックを許可するか (デフォルト: True) 。
+                `CUDAExecutionProvider` に厳密に固定したい場合は False を指定する
+            cpu_num_threads (int | None): CPU 推論時に使うスレッド数 (`intra_op_num_threads`) 。
+                1台のマシンで複数のプロセスを動かすときなどに CPU 使用量を抑えたい場合に1以上の整数を指定する。
+                省略時は ONNX Runtime の既定に従う (`onnx_session_options` を渡した場合はその設定を維持する)
+            enable_cpu_mem_arena (bool | None): CPU 推論時にメモリアリーナを使うか。
+                多数の入力を処理したときのメモリ使用量の漸増を抑えたい場合は False を指定する。
+                省略時は ONNX Runtime の既定に従う (`onnx_session_options` を渡した場合はその設定を維持する)
+            onnx_session_options (Any | None): セッションの作成に使う `onnxruntime.SessionOptions` オブジェクト。
+                省略時は Style-Bert-VITS2 向けに調整した `SessionOptions` を利用する。
+                `cpu_num_threads` や `enable_cpu_mem_arena` を併用した場合は、渡したオブジェクトの対応する属性が指定値で上書きされる
             use_fp16 (bool): FP16 で推論を行うかどうか (ONNX 推論時は無視される)
         """
 
         self.model_path: Path = model_path
         self.device: str = device
-        self.onnx_providers: Sequence[str | tuple[str, dict[str, Any]]] = onnx_providers  # fmt: skip
+        self.onnx_providers: Sequence[ONNXProvider] = (
+            onnx_providers
+            if onnx_providers is not None
+            else torch_device_to_onnx_providers("cpu")
+        )
+        self.allow_provider_fallback: bool = allow_provider_fallback
         self.cpu_num_threads: int | None = cpu_num_threads
+        self.enable_cpu_mem_arena: bool | None = enable_cpu_mem_arena
+        self.onnx_session_options: Any | None = onnx_session_options
         self.use_fp16: bool = use_fp16
 
         # ONNX 形式のモデルかどうか
@@ -219,8 +245,10 @@ class TTSModel:
 
         # ONNX 推論時
         else:
+            if len(self.onnx_providers) == 0:
+                raise ValueError("onnx_providers must not be empty.")
+
             # 推論時に一番優先される ExecutionProvider の名前を取得
-            assert len(self.onnx_providers) > 0
             first_provider_name = (
                 self.onnx_providers[0]
                 if type(self.onnx_providers[0]) is str
@@ -228,27 +256,37 @@ class TTSModel:
             )
 
             # 推論セッションの設定
-            sess_options = onnxruntime.SessionOptions()
-            ## ONNX モデルの作成時にすでに onnxsim により最適化されていることから、ロード高速化のため最適化を無効にする
-            ## DmlExecutionProvider が先頭に指定されているときのみ、DirectML 推論の高速化のためすべての最適化を有効にする
-            if first_provider_name == "DmlExecutionProvider":
-                sess_options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_ALL  # fmt: skip
+            ## SessionOptions が渡された場合は、明示された設定項目だけを上書きする
+            if self.onnx_session_options is not None:
+                sess_options = self.onnx_session_options
             else:
-                sess_options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL  # fmt: skip
-            ## エラー以外のログを出力しない
-            ## 本来は log_severity_level = 3 だけで効くはずだが、なぜか CUDA 系のログが抑制できないので set_default_logger_severity() も呼び出している
-            sess_options.log_severity_level = 3
-            onnxruntime.set_default_logger_severity(3)
+                sess_options = onnxruntime.SessionOptions()
+                ## ONNX モデルの作成時にすでに onnxsim により最適化されていることから、ロード高速化のため最適化を無効にする
+                ## DmlExecutionProvider が先頭に指定されているときのみ、DirectML 推論の高速化のためすべての最適化を有効にする
+                if first_provider_name == "DmlExecutionProvider":
+                    sess_options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_ALL  # fmt: skip
+                else:
+                    sess_options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL  # fmt: skip
+                ## エラー以外のログを出力しない
+                ## 本来は log_severity_level = 3 だけで効くはずだが、なぜか CUDA 系のログが抑制できないので set_default_logger_severity() も呼び出している
+                sess_options.log_severity_level = 3
+                onnxruntime.set_default_logger_severity(3)
             ## 1 台のマシンで複数のプロセスを動かす場合などに備え、指定された場合のみ CPU スレッド数を制限する
             if self.cpu_num_threads is not None:
                 sess_options.intra_op_num_threads = self.cpu_num_threads
+            ## 指定された場合のみメモリアリーナの使用有無を切り替える
+            if self.enable_cpu_mem_arena is not None:
+                sess_options.enable_cpu_mem_arena = self.enable_cpu_mem_arena
 
             # ONNX モデルをロードし、推論セッションを初期化
-            self.onnx_session = onnxruntime.InferenceSession(
+            onnx_session = onnxruntime.InferenceSession(
                 str(self.model_path),
                 sess_options=sess_options,
                 providers=self.onnx_providers,
             )
+            if self.allow_provider_fallback is False:
+                verify_onnx_session_provider(onnx_session, first_provider_name)
+            self.onnx_session = onnx_session
             logger.info(
                 f"Model loaded successfully from {self.model_path} to {self.onnx_session.get_providers()[0]} ({time.time() - start_time:.2f}s)"
             )
@@ -748,7 +786,7 @@ class TTSModelHolder:
         model_root_dir: Path,
         *,
         device: str,
-        onnx_providers: Sequence[str | tuple[str, dict[str, Any]]],
+        onnx_providers: Sequence[ONNXProvider],
         ignore_onnx: bool = False,
         use_fp16: bool = False,
     ) -> None:
@@ -771,14 +809,14 @@ class TTSModelHolder:
         Args:
             model_root_dir (Path): 音声合成モデルが配置されているディレクトリのパス
             device (str): PyTorch 推論での音声合成時に利用するデバイス (cpu, cuda, mps など)
-            onnx_providers (list[str]): ONNX 推論で利用する ExecutionProvider (CPUExecutionProvider, CUDAExecutionProvider など)
+            onnx_providers (Sequence[ONNXProvider]): ONNX Runtime の Execution Provider 名、または `(名前, 設定辞書)` のタプルを優先順に並べたシーケンス
             ignore_onnx (bool, optional): ONNX モデルを除外するかどうか. Defaults to False.
             use_fp16 (bool, optional): FP16 で推論を行うかどうか (ONNX 推論時は無視される). Defaults to False.
         """
 
         self.root_dir: Path = model_root_dir
         self.device: str = device
-        self.onnx_providers: Sequence[str | tuple[str, dict[str, Any]]] = onnx_providers  # fmt: skip
+        self.onnx_providers: Sequence[ONNXProvider] = onnx_providers
         self.ignore_onnx: bool = ignore_onnx
         self.use_fp16: bool = use_fp16
         self.model_files_dict: dict[str, list[Path]] = {}

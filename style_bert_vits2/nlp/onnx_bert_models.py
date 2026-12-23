@@ -29,6 +29,11 @@ from style_bert_vits2.logging import logger
 from style_bert_vits2.nlp.english.tokenizer import (
     load_deberta_v3_sentencepiece_tokenizer,
 )
+from style_bert_vits2.utils import (
+    ONNXProvider,
+    torch_device_to_onnx_providers,
+    verify_onnx_session_provider,
+)
 
 
 # 各言語ごとのロード済みの BERT モデルを格納する辞書
@@ -45,12 +50,14 @@ def load_model(
     language: Languages,
     *,
     pretrained_model_name_or_path: str | None = None,
-    onnx_providers: Sequence[str | tuple[str, dict[str, Any]]] = [("CPUExecutionProvider", {"arena_extend_strategy": "kSameAsRequested"})],
+    onnx_providers: Sequence[ONNXProvider] | None = None,
+    allow_provider_fallback: bool = True,
     cpu_num_threads: int | None = None,
+    enable_cpu_mem_arena: bool | None = None,
+    onnx_session_options: Any | None = None,
     cache_dir: str | None = None,
     revision: str = "main",
-    enable_cpu_mem_arena: bool | None = None,
-) -> onnxruntime.InferenceSession:  # fmt: skip
+) -> onnxruntime.InferenceSession:
     """
     指定された言語の ONNX 版 BERT モデルをロードし、ロード済みの ONNX 版 BERT モデルを返す。
     一度ロードされていれば、ロード済みの ONNX 版 BERT モデルを即座に返す。
@@ -65,11 +72,21 @@ def load_model(
     Args:
         language (Languages): ロードする学習済みモデルの対象言語
         pretrained_model_name_or_path (str | None): ロードする学習済みモデルの名前またはパス。指定しない場合はデフォルトのパスが利用される (デフォルト: None)
-        onnx_providers (list[str]): ONNX 推論で利用する ExecutionProvider (CPUExecutionProvider, CUDAExecutionProvider など)
-        cpu_num_threads (int | None): 1 つの演算に使う CPU スレッド数。指定しない場合は ONNX Runtime の既定値が利用される (デフォルト: None)
+        onnx_providers (Sequence[ONNXProvider] | None): ONNX Runtime の Execution Provider 名、または `(名前, 設定辞書)` のタプルを優先順に並べたシーケンス。
+            省略した場合は `CPUExecutionProvider` を利用する
+        allow_provider_fallback (bool): 最優先の Execution Provider で初期化や推論に失敗した際、後続プロバイダへのフォールバックを許可するか (デフォルト: True) 。
+            `CUDAExecutionProvider` に厳密に固定したい場合は False を指定する
+        cpu_num_threads (int | None): CPU 推論時に使うスレッド数 (`intra_op_num_threads`) 。
+            1台のマシンで複数のプロセスを動かすときなどに CPU 使用量を抑えたい場合に1以上の整数を指定する。
+            省略時は ONNX Runtime の既定に従う (`onnx_session_options` を渡した場合はその設定を維持する)
+        enable_cpu_mem_arena (bool | None): CPU 推論時にメモリアリーナを使うか。
+            多数の入力を処理したときのメモリ使用量の漸増を抑えたい場合は False を指定する。
+            省略時は最優先の Execution Provider が `CPUExecutionProvider` の場合だけ無効化し、それ以外は ONNX Runtime の既定に従う (`onnx_session_options` を渡した場合はその設定を維持する)
+        onnx_session_options (Any | None): セッションの作成に使う `onnxruntime.SessionOptions` オブジェクト。
+            省略時は Style-Bert-VITS2 向けに調整した `SessionOptions` を利用する。
+            `cpu_num_threads` や `enable_cpu_mem_arena` を併用した場合は、渡したオブジェクトの対応する属性が指定値で上書きされる
         cache_dir (str | None): モデルのキャッシュディレクトリ。指定しない場合はデフォルトのキャッシュディレクトリが利用される (デフォルト: None)
         revision (str): モデルの Hugging Face 上の Git リビジョン。指定しない場合は最新の main ブランチの内容が利用される (デフォルト: None)
-        enable_cpu_mem_arena (bool | None): CPU 推論時にもメモリアリーナを有効化するかどうか。デフォルトでは GPU 推論時のみ有効化される (デフォルト: None)
 
     Returns:
         onnxruntime.InferenceSession: ロード済みの BERT モデル
@@ -78,6 +95,13 @@ def load_model(
     # すでにロード済みの場合はそのまま返す
     if language in __loaded_models:
         return __loaded_models[language]
+
+    # onnx_providers が指定されていない場合は CPU 推論を利用
+    if onnx_providers is None:
+        onnx_providers = torch_device_to_onnx_providers("cpu")
+    # 空の列は指定の誤りとして、モデルのダウンロードより前に通知する
+    elif len(onnx_providers) == 0:
+        raise ValueError("onnx_providers must not be empty.")
 
     # pretrained_model_name_or_path が指定されていない場合はデフォルトのパスを利用
     if pretrained_model_name_or_path is None:
@@ -111,19 +135,22 @@ def load_model(
         model_path = Path(pretrained_model_name_or_path).resolve() / "model_fp16.onnx"
 
     # 推論時に一番優先される ExecutionProvider の名前を取得
-    assert len(onnx_providers) > 0
     first_provider_name = (
         onnx_providers[0] if type(onnx_providers[0]) is str else onnx_providers[0][0]
     )
 
     # 推論セッションの設定
-    sess_options = onnxruntime.SessionOptions()
-    ## ONNX モデルの作成時にすでに onnxsim により最適化されていることから、ロード高速化のため最適化を無効にする
-    sess_options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL  # fmt: skip
-    ## エラー以外のログを出力しない
-    ## 本来は log_severity_level = 3 だけで効くはずだが、なぜか CUDA 系のログが抑制できないので set_default_logger_severity() も呼び出している
-    sess_options.log_severity_level = 3
-    onnxruntime.set_default_logger_severity(3)
+    ## SessionOptions が渡された場合は、明示された設定項目だけを上書きする
+    if onnx_session_options is not None:
+        sess_options = onnx_session_options
+    else:
+        sess_options = onnxruntime.SessionOptions()
+        ## ONNX モデルの作成時にすでに onnxsim により最適化されていることから、ロード高速化のため最適化を無効にする
+        sess_options.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL  # fmt: skip
+        ## エラー以外のログを出力しない
+        ## 本来は log_severity_level = 3 だけで効くはずだが、なぜか CUDA 系のログが抑制できないので set_default_logger_severity() も呼び出している
+        sess_options.log_severity_level = 3
+        onnxruntime.set_default_logger_severity(3)
 
     # CPU 推論時のみ enable_cpu_mem_arena を無効化し、BERT モデルの推論セッションより富豪的なメモリ消費を防止する
     ## 既に RunOptions の memory.enable_memory_arena_shrinkage や、ProviderOptions の "arena_extend_strategy": "kSameAsRequested" を指定して
@@ -137,7 +164,8 @@ def load_model(
     if enable_cpu_mem_arena is not None:
         sess_options.enable_cpu_mem_arena = enable_cpu_mem_arena
     ## 明示的に enable_cpu_mem_arena が指定されていない場合は、推論セッションが CPUExecutionProvider の場合のみメモリアリーナを無効化する
-    elif first_provider_name == "CPUExecutionProvider":
+    ## ただし SessionOptions が渡された場合は、その設定を維持する
+    elif onnx_session_options is None and first_provider_name == "CPUExecutionProvider":
         sess_options.enable_cpu_mem_arena = False
     ## 1 台のマシンで複数のプロセスを動かす場合などに備え、指定された場合のみ CPU スレッド数を制限する
     if cpu_num_threads is not None:
@@ -145,11 +173,14 @@ def load_model(
 
     # BERT モデルをロードし、辞書に格納して返す
     start_time = time.time()
-    __loaded_models[language] = onnxruntime.InferenceSession(
+    session = onnxruntime.InferenceSession(
         model_path,
         sess_options=sess_options,
         providers=onnx_providers,
     )
+    if allow_provider_fallback is False:
+        verify_onnx_session_provider(session, first_provider_name)
+    __loaded_models[language] = session
     logger.info(
         f"Loaded the {language.name} ONNX BERT model from {pretrained_model_name_or_path} ({time.time() - start_time:.2f}s)"
     )

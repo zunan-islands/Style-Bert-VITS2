@@ -4,9 +4,12 @@ from typing import Any
 import onnxruntime
 
 
+ONNXProvider = str | tuple[str, dict[str, Any]]
+
+
 def torch_device_to_onnx_providers(
     device: str,
-) -> Sequence[str | tuple[str, dict[str, Any]]]:
+) -> Sequence[ONNXProvider]:
     """
     PyTorch のデバイス種別を ONNX の ExecutionProvider に変換する
 
@@ -14,7 +17,7 @@ def torch_device_to_onnx_providers(
         device (str): PyTorch のデバイス種別
 
     Returns:
-        Sequence[str | tuple[str, dict[str, Any]]]: ExecutionProvider のリスト
+        Sequence[ONNXProvider]: ExecutionProvider のリスト
     """
 
     if device.startswith("cuda"):
@@ -39,16 +42,39 @@ def torch_device_to_onnx_providers(
         ]
 
 
+def verify_onnx_session_provider(
+    onnx_session: onnxruntime.InferenceSession,
+    provider_name: str,
+) -> None:
+    """
+    最優先の ExecutionProvider が実際に有効化されたことを確認し、推論時のフォールバックも無効化する
+
+    Args:
+        onnx_session (onnxruntime.InferenceSession): 初期化済みの ONNX セッション
+        provider_name (str): 最優先に指定した ExecutionProvider の名前
+
+    Raises:
+        RuntimeError: 最優先の ExecutionProvider が有効化されなかった場合
+    """
+
+    # CUDA の初期化失敗で既に CPU に切り替わった場合を検出し、推論時の再試行も止める
+    if onnx_session.get_providers()[0] != provider_name:
+        raise RuntimeError(
+            f"ONNX Runtime did not activate the requested provider: {provider_name}"
+        )
+    onnx_session.disable_fallback()
+
+
 def get_onnx_device_options(
     onnx_session: onnxruntime.InferenceSession,
-    onnx_providers: Sequence[str | tuple[str, dict[str, Any]]],
+    onnx_providers: Sequence[ONNXProvider],
 ) -> tuple[str, int, Any]:
     """
     ONNX 推論時のデバイス関連のオプションを取得する
 
     Args:
         onnx_session (onnxruntime.InferenceSession): 初期化済みの ONNX セッション
-        onnx_providers (Sequence[str | tuple[str, dict[str, Any]]]): ExecutionProvider のリスト
+        onnx_providers (Sequence[ONNXProvider]): ExecutionProvider のリスト
 
     Returns:
         tuple[str, int, Any]: 入力テンソルの転送に使用するデバイス種別, デバイス ID, 実行オプション
