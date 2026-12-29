@@ -184,7 +184,7 @@ build-backend = "uv_build"
 [tool.uv]
 default-groups = ["core"]
 exclude-newer = "1 week"
-exclude-newer-package = { pydomino-prebuilt = false, pyopenjtalk-plus = false }
+exclude-newer-package = { aivmlib = false, pydomino-prebuilt = false, pyopenjtalk-plus = false }
 
 # ビルド設定
 [tool.uv.build-backend]
