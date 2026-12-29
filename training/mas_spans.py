@@ -9,9 +9,11 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import librosa
 import numpy as np
 import torch
 from numpy.typing import NDArray
+from pydomino import Aligner
 
 from style_bert_vits2.logging import logger
 from training.utils import load_filepaths_and_text
@@ -43,9 +45,6 @@ class MASSpanWriter:
             frames_per_second (float): スペクトログラムの1秒あたりのフレーム数 (サンプルレート / ホップ長)
         """
 
-        # pydomino はこの機能を使うときだけ必要なので、ここで読み込む
-        from pydomino import Aligner
-
         # 音素列と音声から音素ごとの時刻を求めるアライナー (write_lists() と phone_spans() で使う)
         self.aligner = Aligner()
         # 秒をスペクトログラムのフレームへ換算する係数
@@ -60,9 +59,6 @@ class MASSpanWriter:
             list_paths (list[str]): train.list などのファイル一覧
             wavs_dir (Path): ファイル一覧の音声パスの基準になるディレクトリ
         """
-
-        # librosa は読み込みが重いので、範囲を作るときだけ読み込む
-        import librosa
 
         written = 0
         failed = 0
