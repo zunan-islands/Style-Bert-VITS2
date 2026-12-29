@@ -653,16 +653,13 @@ __CLI_OPTION_CONTEXT = re.compile(
 __CLI_OPTION_SUFFIX = re.compile(
     r"[`」』）)]?[ \t\u3000]*(?:を(?:指定|付け|渡|追加|使)|オプション)"
 )
-# 入力する認証番号は桁読みとし、「0000ではなく、777777」の訂正後の番号にも適用する
-__AUTHENTICATION_CODE_TEMPLATE = (
-    r"(?P<label>(?:認証コード|確認コード|ワンタイムパスワード|暗証番号)[ \u3000]*"
-    r"(?:は|が|に|[:：、,])?[ \u3000]*[「『\[{quotes}]?)"
-    r"(?P<first>{digits})(?:(?P<contrast>ではなく[、, \u3000]*)(?P<second>{digits}))?"
-    r"(?=$|[ \u3000、。,.!?！？）」』\]{quotes}]|です|でした|である|を|が|と|に入力|になります)"
-)
 # 正規化前の本文から4〜8桁の認証コード・暗証番号を検出するパターン
+## 入力する認証番号は桁読みとし、「0000ではなく、777777」の訂正後の番号にも適用する
 __AUTHENTICATION_CODE_PATTERN = re.compile(
-    __AUTHENTICATION_CODE_TEMPLATE.format(digits=r"[0-9]{4,8}", quotes="")
+    r"(?P<label>(?:認証コード|確認コード|ワンタイムパスワード|暗証番号)[ \u3000]*"
+    r"(?:は|が|に|[:：、,])?[ \u3000]*[「『\[]?)"
+    r"(?P<first>[0-9]{4,8})(?:(?P<contrast>ではなく[、, \u3000]*)(?P<second>[0-9]{4,8}))?"
+    r"(?=$|[ \u3000、。,.!?！？）」』\]]|です|でした|である|を|が|と|に入力|になります)"
 )
 # 数字1桁をカタカナで桁読みする際の固定読み表 (IPv4・カード番号・認証コード・カラーコードで共用)
 __DIGIT_KANA_READINGS = (
@@ -680,14 +677,6 @@ __DIGIT_KANA_READINGS = (
 # ASCII 数字をカタカナの1桁読みへ変換する str.translate() 用テーブル
 __DIGIT_KANA_TRANSLATE_TABLE = str.maketrans(
     dict(zip("0123456789", __DIGIT_KANA_READINGS, strict=True))
-)
-# 正規化済み本文から、桁読みカタカナへ展開された認証コードの範囲を再検出するパターン
-__AUTHENTICATION_CODE_READING_PATTERN = re.compile(
-    __AUTHENTICATION_CODE_TEMPLATE.format(
-        digits="(?:" + "|".join(__DIGIT_KANA_READINGS) + "){4,8}",
-        # SBV2 の句読点変換で鉤括弧から変わるアポストロフィも読みの境界にする
-        quotes="'",
-    )
 )
 # 負の数の符号 (「値は-0.5」「前年比-3.2%」「－１」) を検出する
 ## 数字・漢数字・英字・閉じ括弧の後の「-」は範囲・引き算・型番や部屋番号の区切りなので除き、「- 1つ目」のように空白が続く箇条書きの記号も除く
@@ -2054,24 +2043,7 @@ __IRODORI_PUNCTUATION_CLEANUP_PATTERN = re.compile(
 )
 
 
-def has_acceptance_list_context(text: str) -> bool:
-    """
-    行頭の丸を可否の判定として読む文脈があるかを返す。
-
-    Args:
-        text (str): 改行を含む正規化前の本文
-
-    Returns:
-        bool: 可否の見出し、凡例、またはバツで始まる行がある場合は True
-    """
-
-    return (
-        re.search(rf"(?m)^[ \t\u3000]*{__CROSS_MARK}[ \t\u3000]*\S", text) is not None
-        or __ACCEPTANCE_LIST_HEADING_PATTERN.search(text) is not None
-    )
-
-
-def __normalize_kanji_and_separators(text: str, *, is_acceptance_list: bool) -> str:
+def __normalize_kanji_and_separators(text: str) -> str:
     """
     漢数字の数列表記・ゼロの表記揺れ・数字間の長音記号を正規化する。
 
@@ -2091,7 +2063,6 @@ def __normalize_kanji_and_separators(text: str, *, is_acceptance_list: bool) -> 
 
     Args:
         text (str): 正規化するテキスト
-        is_acceptance_list (bool): 行頭の丸を可否の判定として読む場合は True
 
     Returns:
         str: 正規化されたテキスト
@@ -2108,11 +2079,12 @@ def __normalize_kanji_and_separators(text: str, *, is_acceptance_list: bool) -> 
     follows_acceptance_heading = False
     for index in range(0, len(blocks), 2):
         block = blocks[index]
-        if (
-            is_acceptance_list
-            or follows_acceptance_heading
-            or has_acceptance_list_context(block)
-        ):
+        has_acceptance_context = (
+            re.search(rf"(?m)^[ \t\u3000]*{__CROSS_MARK}[ \t\u3000]*\S", block)
+            is not None
+            or __ACCEPTANCE_LIST_HEADING_PATTERN.search(block) is not None
+        )
+        if follows_acceptance_heading is True or has_acceptance_context is True:
             # 「○一般」の白丸は、後続の漢数字とつながって桁読みになる前に「マル」と読む
             blocks[index] = re.sub(compact_bullet_pattern, r"\1マル", block)
         else:
@@ -2226,7 +2198,6 @@ def normalize_text(
     text: str,
     *,
     for_irodori: bool = False,
-    is_acceptance_list: bool = False,
     return_details: Literal[False] = False,
     return_analysis_text: Literal[False] = False,
 ) -> str: ...
@@ -2237,7 +2208,6 @@ def normalize_text(
     text: str,
     *,
     for_irodori: bool = False,
-    is_acceptance_list: bool = False,
     return_details: Literal[True],
     return_analysis_text: bool = False,
 ) -> NormalizationResult: ...
@@ -2248,7 +2218,6 @@ def normalize_text(
     text: str,
     *,
     for_irodori: bool = False,
-    is_acceptance_list: bool = False,
     return_details: bool = False,
     return_analysis_text: Literal[True],
 ) -> NormalizationResult: ...
@@ -2258,7 +2227,6 @@ def normalize_text(
     text: str,
     *,
     for_irodori: bool = False,
-    is_acceptance_list: bool = False,
     return_details: bool = False,
     return_analysis_text: bool = False,
 ) -> str | NormalizationResult:
@@ -2289,7 +2257,6 @@ def normalize_text(
     Args:
         text (str): 正規化するテキスト
         for_irodori (bool): Irodori-TTS 向けの正規化ルールを適用するかどうか (True のときは全角役物へ変換し通常の日本語文章に近い形にする)
-        is_acceptance_list (bool): 可否一覧を行ごとに正規化する場合に、その行が属する一覧の文脈を渡す
         return_details (bool): 発話内容を置換した区間の由来も返すかどうか
         return_analysis_text (bool): pyopenjtalk の形態素解析に渡す解析用テキストも返すかどうか (句読点を「、」「。」に戻し、括弧と辞書照合に必要な中黒も残す)
 
@@ -2426,7 +2393,7 @@ def normalize_text(
     # __replace_symbols() より前に実行する必要がある（さもなければ __replace_symbols() 内の
     # 指数変換 (num2words) が生成した漢数字（零点零零零零零一二三の「一二三」等）まで
     # 半角数字に変換されてしまう）
-    text = __normalize_kanji_and_separators(text, is_acceptance_list=is_acceptance_list)
+    text = __normalize_kanji_and_separators(text)
 
     # 電話番号の前の独立した「問　03・5436・9600」は「問」を「トイ」へ変換し、問い合わせ見出しの読みを固定
     text = re.sub(
@@ -2850,25 +2817,6 @@ def normalize_text(
         transliterations=tuple(
             detail for detail in details if detail.category == "transliteration"
         ),
-    )
-
-
-def find_authentication_code_reading_spans(text: str) -> tuple[tuple[int, int], ...]:
-    """
-    正規化済み本文から、桁読みで書き出した認証コードの範囲を返す。
-
-    Args:
-        text (str): 日本語正規化済みの本文
-
-    Returns:
-        tuple[tuple[int, int], ...]: 各認証コードの開始・終了文字位置 (終了位置は排他的)
-    """
-
-    return tuple(
-        match.span(group)
-        for match in __AUTHENTICATION_CODE_READING_PATTERN.finditer(text)
-        for group in ("first", "second")
-        if match.start(group) >= 0
     )
 
 

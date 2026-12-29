@@ -15,7 +15,6 @@ from style_bert_vits2.nlp.japanese.normalizer import (
     __CORE_DICTIONARY_ALPHANUMERIC_WORD_PATTERN,  # pyright: ignore[reportPrivateUsage]
     __IRODORI_SYMBOL_REPLACE_MAP,  # pyright: ignore[reportPrivateUsage]
     NormalizationResult,
-    find_authentication_code_reading_spans,
     normalize_text,
 )
 
@@ -1787,23 +1786,16 @@ def test_normalize_ipv4_url_reads_port_and_keeps_numeric_path() -> None:
 
 
 @pytest.mark.parametrize("for_irodori", [False, True])
-def test_normalized_authentication_code_reading_spans_accept_quotes(
+def test_normalized_authentication_code_quotes(
     for_irodori: bool,
 ) -> None:
-    """句読点を置き換えた本文から、引用符内の認証コードの読みだけを特定する。"""
+    """鉤括弧内の認証コードは桁読みへ展開される。"""
 
     label = "認証コードは"
     digits = "ナナ" * 6
     opening, closing = ("「", "」") if for_irodori is True else ("'", "'")
     normalized = normalize_text(label + "「777777」", for_irodori=for_irodori)
     assert normalized == label + opening + digits + closing
-    ((start, end),) = find_authentication_code_reading_spans(normalized)
-    assert start == len(label + opening)
-    assert normalized[start:end] == digits
-    # 桁読みを検出する引用符の追加は、入力数字を変換する境界に影響しない
-    assert normalize_text(label + "'777777'", for_irodori=for_irodori) == (
-        label + opening + "777777" + closing
-    )
 
 
 @pytest.mark.parametrize(
