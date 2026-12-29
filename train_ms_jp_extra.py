@@ -239,7 +239,7 @@ def run():
     parser.add_argument(
         "--mas_span_tolerance",
         type=int,
-        default=-1,
+        default=4,
         help="Restrict MAS to the forced-alignment span of each phone widened by this many frames. The spans are computed with pydomino on the first run and saved as <audio>.domino_spans.pt. Disabled when negative.",
     )
     parser.add_argument(

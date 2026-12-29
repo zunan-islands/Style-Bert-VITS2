@@ -68,6 +68,7 @@
     "n_layers_q": 3,
     "use_spectral_norm": false,
     "gin_channels": 512,
+    "use_cumulative_duration_rounding": true,
     "slm": {
       "model": "./slm/wavlm-base-plus",
       "sr": 16000,

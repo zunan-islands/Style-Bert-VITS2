@@ -1013,6 +1013,9 @@ class SynthesizerTrn(nn.Module):
         )
         self.use_sdp = use_sdp
         self.use_noise_scaled_mas = kwargs.get("use_noise_scaled_mas", False)
+        self.use_cumulative_duration_rounding: bool = bool(
+            kwargs.get("use_cumulative_duration_rounding", False)
+        )
         self.mas_noise_scale_initial = kwargs.get("mas_noise_scale_initial", 0.01)
         self.noise_scale_delta = kwargs.get("noise_scale_delta", 2e-6)
         self.current_mas_noise_scale = self.mas_noise_scale_initial
@@ -1074,8 +1077,10 @@ class SynthesizerTrn(nn.Module):
         self.sdp = StochasticDurationPredictor(
             hidden_channels, 192, 3, 0.5, 4, gin_channels=gin_channels
         )
+        # 2 層 Conv の DP が文脈に応じた音素長の差を学びやすいよう dropout を 0.1 に下げる
+        dp_dropout = 0.1 if self.use_cumulative_duration_rounding else 0.5
         self.dp = DurationPredictor(
-            hidden_channels, 256, 3, 0.5, gin_channels=gin_channels
+            hidden_channels, 256, 3, dp_dropout, gin_channels=gin_channels
         )
 
         if n_speakers >= 1:
@@ -1176,10 +1181,74 @@ class SynthesizerTrn(nn.Module):
 
         logw_ = torch.log(w + 1e-6) * x_mask
         logw = self.dp(x, x_mask, g=g)
-        # logw_sdp = self.sdp(x, x_mask, g=g, reverse=True, noise_scale=1.0)
-        l_length_dp = torch.sum((logw - logw_) ** 2, [1, 2]) / torch.sum(
-            x_mask
-        )  # for averaging
+        if self.use_cumulative_duration_rounding:
+            # トークン単位の対数 MSE では音素と blank の割り振りが揺れるクラスほど予測が短く縮みやすい
+            # 音素と前後 blank の半分ずつをまとめた合計フレームに対数誤差と線形フレーム誤差を併用し、長音や休止の短縮を防ぐ
+            w_pred = torch.exp(logw.clamp(max=math.log(200.0))) * x_mask
+            mask_denom = x_mask.sum([1, 2]).clamp_min(1.0)
+            loss_tok_log = (
+                F.smooth_l1_loss(
+                    torch.log(w_pred + 1e-4),
+                    torch.log(w + 1e-4),
+                    beta=0.2,
+                    reduction="none",
+                )
+                * x_mask
+            ).sum([1, 2]) / mask_denom
+            loss_tot = F.smooth_l1_loss(
+                torch.log(w_pred.sum([1, 2]) + 1e-4),
+                torch.log(w.sum([1, 2]) + 1e-4),
+                beta=0.05,
+                reduction="none",
+            )
+            if w.size(-1) >= 3:
+                phone_count = (w.size(-1) - 1) // 2
+                blanks_pred = w_pred[:, :, 0::2]
+                phones_pred = w_pred[:, :, 1 : 2 * phone_count + 1 : 2]
+                blanks_true = w[:, :, 0::2]
+                phones_true = w[:, :, 1 : 2 * phone_count + 1 : 2]
+                group_mask = x_mask[:, :, 1 : 2 * phone_count + 1 : 2]
+                group_denom = group_mask.sum([1, 2]).clamp_min(1.0)
+                g_pred = (
+                    phones_pred
+                    + 0.5 * blanks_pred[:, :, :phone_count]
+                    + 0.5 * blanks_pred[:, :, 1 : phone_count + 1]
+                ) * group_mask
+                g_true = (
+                    phones_true
+                    + 0.5 * blanks_true[:, :, :phone_count]
+                    + 0.5 * blanks_true[:, :, 1 : phone_count + 1]
+                ) * group_mask
+                loss_group_log = (
+                    F.smooth_l1_loss(
+                        torch.log(g_pred + 1e-4),
+                        torch.log(g_true + 1e-4),
+                        beta=0.15,
+                        reduction="none",
+                    )
+                    * group_mask
+                ).sum([1, 2]) / group_denom
+                loss_group_lin = (
+                    F.smooth_l1_loss(
+                        g_pred / 10.0,
+                        g_true / 10.0,
+                        beta=0.2,
+                        reduction="none",
+                    )
+                    * group_mask
+                ).sum([1, 2]) / group_denom
+                l_length_dp = (
+                    loss_group_log
+                    + 1.5 * loss_group_lin
+                    + 0.25 * loss_tok_log
+                    + 0.1 * loss_tot
+                )
+            else:
+                l_length_dp = loss_tok_log + 0.1 * loss_tot
+        else:
+            l_length_dp = torch.sum((logw - logw_) ** 2, [1, 2]) / torch.sum(
+                x_mask
+            )  # for averaging
         # l_length_sdp += torch.sum((logw_sdp - logw_) ** 2, [1, 2]) / torch.sum(x_mask)
 
         l_length = l_length_dp + l_length_sdp
@@ -1264,12 +1333,25 @@ class SynthesizerTrn(nn.Module):
         # 精度クリティカルな部分 (SDP/DP, Flow) は常に FP32 で実行する
 
         # SDP (Stochastic Duration Predictor) / DP (Duration Predictor)
-        logw = self.sdp(x, x_mask, g=g, reverse=True, noise_scale=noise_scale_w) * (
-            sdp_ratio
-        ) + self.dp(x, x_mask, g=g) * (1 - sdp_ratio)
+        if self.use_cumulative_duration_rounding:
+            # SDP は ceil で元の整数フレームに戻る前提で学習されているため先に ceil を適用する
+            # DP の予測フレームと線形混合したうえで累積和を四捨五入し、丸め誤差の蓄積と 0 フレーム化を防ぐ
+            logw_sdp = self.sdp(x, x_mask, g=g, reverse=True, noise_scale=noise_scale_w)
+            logw_dp = self.dp(x, x_mask, g=g)
+            w_dp = torch.clamp(torch.exp(logw_dp) * length_scale, min=1.0) * x_mask
+            w_sdp = torch.ceil(torch.exp(logw_sdp) * length_scale) * x_mask
+            w_mix = (1.0 - sdp_ratio) * w_dp + sdp_ratio * w_sdp
+            acc = torch.floor(torch.cumsum(w_mix, dim=-1) + 0.5)
+            prev = F.pad(acc[:, :, :-1], (1, 0), value=0.0)
+            w_ceil = (acc - prev) * x_mask
+            w_ceil = torch.where(x_mask > 0, torch.clamp(w_ceil, min=1.0), w_ceil)
+        else:
+            logw = self.sdp(x, x_mask, g=g, reverse=True, noise_scale=noise_scale_w) * (
+                sdp_ratio
+            ) + self.dp(x, x_mask, g=g) * (1 - sdp_ratio)
 
-        w = torch.exp(logw) * x_mask * length_scale
-        w_ceil = torch.ceil(w)
+            w = torch.exp(logw) * x_mask * length_scale
+            w_ceil = torch.ceil(w)
 
         # durations_frames_override が指定された場合、指定されたトークンのみ duration を上書きする
         if durations_frames_override is not None:

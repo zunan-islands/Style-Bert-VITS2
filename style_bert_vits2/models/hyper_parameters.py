@@ -119,6 +119,8 @@ class HyperParametersModel(BaseModel):
     speaker_adapter_bottleneck_dim: int = 96
     use_fixed_isometric_speaker_projection: bool = False
     speaker_projection_scale_init: float = 1.0
+    # 音素と前後 blank をまとめた単位での DP 損失と推論時の累積丸めを有効にするか (既存モデルとの互換のため既定は False)
+    use_cumulative_duration_rounding: bool = False
     slm: HyperParametersModelSLM = HyperParametersModelSLM()
 
 
