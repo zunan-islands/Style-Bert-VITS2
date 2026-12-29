@@ -15,4 +15,5 @@
     "python.envFile": "",
     // Pylance の Type Checking を有効化
     "python.languageServer": "Pylance",
+    "python-envs.defaultEnvManager": "ms-python.python:venv",
 }

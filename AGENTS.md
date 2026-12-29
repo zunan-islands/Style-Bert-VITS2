@@ -56,7 +56,7 @@ uv sync --group webui --group server --group train
 | グループ | 用途 | 追加される依存 |
 |---------|------|---------------|
 | core | 基盤（デフォルト） | torch, torchaudio, onnxruntime, ruff, pyright, pytest 等 |
-| tools | ONNX 変換 | onnx, onnxsim-prebuilt, onnxconverter-common |
+| tools | ONNX 変換 | onnx, onnxsim, onnxconverter-common |
 | server | FastAPI サーバー | GPUtil, psutil, requests |
 | webui | Gradio WebUI | gradio, umap-learn |
 | train | 学習・前処理 | pyannote.audio, tensorboard, librosa, pyloudnorm |
