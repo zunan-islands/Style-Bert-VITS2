@@ -35,7 +35,7 @@ class NormalizationDetail(BaseModel):
 
 
 class NormalizationResult(BaseModel):
-    """正規化済みテキスト、発話内容の置換区間、転写区間、解析用テキスト。"""
+    """正規化済みテキスト、発話内容の置換区間、カタカナ変換区間、解析用テキスト。"""
 
     text: str
     # 発話内容の照合時に原文を復元する区間 (return_details=True のときだけ集める)
@@ -44,14 +44,12 @@ class NormalizationResult(BaseModel):
     ## pyopenjtalk は漢数字や数字の直後の半角「,」「.」を桁区切りや小数点として読むので、形態素解析にはこちらを渡す
     ## 括弧や中黒も、辞書が語の境界や読みを判定するために必要な形で残す
     analysis_text: str
-    # 語や、コアで原表記のまま読めない単位を転写した区間 (原文を復元する処理でも転写結果を使う)
+    # 語や、コアで原表記のまま読めない単位をカタカナへ変換した区間 (原文を復元する処理でも変換結果を使う)
     transliterations: tuple[NormalizationDetail, ...] = ()
 
 
 # C2K の最大出力長 (未登録の長い英単語は復号途中で切れるため、入力側の上限と合わせて分割判定に使う)
 __C2K_MAX_LENGTH = 64
-# 辞書にない英単語を一度に C2K へ渡す最大文字数 (超える場合は辞書最長一致または等分で分割する)
-__C2K_UNREGISTERED_INPUT_LIMIT = 16
 
 
 # 異体字・旧字体→新字体の変換テーブル
@@ -156,18 +154,6 @@ __URL_PATTERN = re.compile(
     rf"|(?i:www\.)(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{{2,}}(?:{__URL_PORT})?)"
     r"(?:[/?#][-a-zA-Z0-9._~:/?#\[\]@!$&'()*+,;=%]*)?"
     r"[.,')]*"
-)
-# URL の末尾の句読点 (「.」「,」) を URL の一部として残すかを判定するための引用符・括弧の対
-## 「『https://example.com/a.』」のように URL 全体が直接囲まれている場合は、内側のピリオドやカンマも URL に含める
-__URL_QUOTE_PAIRS = (
-    ("('", "')"),
-    ("（'", "'）"),
-    ("「", "」"),
-    ("『", "』"),
-    ('"', '"'),
-    ("'", "'"),
-    ("(", ")"),
-    ("（", "）"),
 )
 # メールアドレスを検出するパターン
 __EMAIL_PATTERN = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
@@ -328,14 +314,6 @@ __TYPE_ARGUMENT_END_PATTERN = re.compile(r"(?:\[\])*[ \t]*([,>])")
 __WAREKI_PATTERN = re.compile(
     r"(?<![A-Za-z0-9])([RHS])(\d{1,2})\.(\d{1,2})\.(\d+)(?!\d|\.\d)"
 )
-# 元号の英字略記から元号名と元年西暦への対応表 (和暦日付の実在検証にも使う)
-__ERA_ABBREVIATIONS = {
-    "R": ("令和", 2019),
-    "H": ("平成", 1989),
-    "S": ("昭和", 1926),
-    "T": ("大正", 1912),
-    "M": ("明治", 1868),
-}
 # 元号略記に「年」「年度」が続く表記 (「R6年度」「H30年」「R元年」) を検出するパターン
 ## 修士課程の「M1年次」「M2年次」は明治ではなく学年の略記なので除外する
 __WAREKI_YEAR_PATTERN = re.compile(
@@ -344,7 +322,7 @@ __WAREKI_YEAR_PATTERN = re.compile(
 # 修士課程の学年表記 (「M1年次」「M2年次」) を検出し、「エムイチ」「エムニ」と読むためのパターン
 __MASTER_COURSE_YEAR_PATTERN = re.compile(r"(?<![A-Za-z0-9])M([12])(?=年次)")
 # 元号に続けて点で区切った和暦の年月日 (「大正15.4.1」「平成元.1.8」) を検出する
-## 2桁の年を西暦に広げる「98.04.11」の日付や、「6.5.1」の版番号として扱われる前に読む
+## 2桁の年を西暦に広げる「98.04.11」の日付や、「6.5.1」のバージョン番号として扱われる前に読む
 __ERA_DOTTED_DATE_PATTERN = re.compile(
     r"(明治|大正|昭和|平成|令和)[ \u3000]?(\d{1,2}|元)\.(\d{1,2})\.(\d{1,2})(?![\d.])"
 )
@@ -407,15 +385,6 @@ __VULGAR_FRACTION_PATTERN = re.compile(r"(\d*)([½⅓⅔¼¾⅕⅖⅗⅘⅙⅚�
 __ROMAN_NUMERAL_PATTERN = re.compile(
     r"([Ⅰ-ⅫⅬⅭⅮⅯⅰ-ⅻⅼⅽⅾⅿ]+)(?:[-‐‑‒–—−ー](?=[0-9零〇一二三四五六七八九十百千万億兆]))?"
 )
-__ROMAN_NUMERAL_VALUES = {
-    "I": 1,
-    "V": 5,
-    "X": 10,
-    "L": 50,
-    "C": 100,
-    "D": 500,
-    "M": 1000,
-}
 __ZERO_HOUR_PATTERN = re.compile(r"(?<![0-9])(午前|午後)?0時(?![0-9分]|間)")
 __TIME_PATTERN = re.compile(r"(\d+)時(\d+)分(?:(\d+)秒)?")
 # コロン区切りの時刻・タイムスタンプ・アスペクト比を検出する
@@ -540,20 +509,12 @@ __NUMBER_SIGN_TO_DROP_PATTERN = re.compile(
 __NUMBER_UNIT_WORD_PATTERN = re.compile(
     r"(?<![A-Za-z0-9.])(?<![A-Za-z][ \u3000])(\d+(?:\.\d+)?)(ct|cal|ft|lx|in|kt)(?![A-Za-z0-9])"
 )
-__NUMBER_UNIT_WORD_MAP = {
-    "ct": "カラット",
-    "cal": "カロリー",
-    "ft": "フィート",
-    "lx": "ルクス",
-    "in": "インチ",
-    "kt": "ノット",
-}
-# 数の前の版の略語 (「Ver.2.0」「ver3」) を検出する
+# 数の前のバージョンの略語 (「Ver.2.0」「ver3」) を検出する
 ## KATAKANA_MAP は「ver」を「バー」と読むので、数の前では「バージョン」と書く
 __VERSION_ABBREVIATION_PATTERN = re.compile(
     r"(?<![A-Za-z])[Vv]er(?:sion)?\.?[ \u3000]?(?=\d)"
 )
-# 点で区切った版番号の前の「v」(「v1.2.3」) を検出する
+# 点で区切ったバージョン番号の前の「v」(「v1.2.3」) を検出する
 ## 英単語のカタカナ読みが「v1.2.3」を1語として扱うと点が消えるので、先に「ブイ」と書き分ける
 __VERSION_V_PATTERN = re.compile(
     r"(?<![A-Za-z])[Vv](?=\d+(?:\.\d+)+(?![\d.]|[A-Za-z]))"
@@ -564,13 +525,13 @@ __IPV4_ADDRESS_PATTERN = re.compile(
     r"(?::(?P<port>[0-9]{1,5})|/(?P<prefix>[0-9]{1,2}))?"
     r"(?![A-Za-z0-9]|\.[0-9]|[:/][0-9])"
 )
-# 版を指す見出しが付いた3項以上の番号は、先頭が2桁でも版番号として読む
-## 「バージョンは」「バージョン:」のように助詞や区切りを挟んだ見出しも、IPv4 アドレスの判定より先に版番号とする
+# バージョンを指す見出しが付いた3項以上の番号は、先頭が2桁でもバージョン番号として読む
+## 「バージョンは」「バージョン:」のように助詞や区切りを挟んだ見出しも、IPv4 アドレスの判定より先にバージョン番号とする
 __LABELED_DOTTED_VERSION_PATTERN = re.compile(
     r"(?P<label>バージョン[ \u3000]?(?:(?:は|が|[:：])[ \u3000]?)?|(?<![A-Za-z])[Vv](?:er(?:sion)?\.?[ \u3000]?)?)"
     r"(?P<version>(?:0|[1-9][0-9]?)(?:\.(?:0|[1-9][0-9]?)){2,})(?!\.?[0-9]|[A-Za-z])"
 )
-# 製品名が版番号を修飾するとき、ゼロ埋めを含む各項を版番号として読む
+# 製品名がバージョン番号を修飾するとき、ゼロ埋めを含む各項をバージョン番号として読む
 ## .js で終わる製品名はカタカナ辞書に登録された表記を使う
 __PRODUCT_VERSION_PATTERN = re.compile(
     r"(?<![A-Za-z0-9.])(?P<product>(?i:Ubuntu|Debian|Fedora|Python|CPython|PyPy|"
@@ -827,47 +788,11 @@ __SYMBOL_YOMI_DETAIL_PATTERN = re.compile(
 
 # =========== __normalize_phone_postal_address_floor() で使う定数・正規表現パターン ===========
 
-# 漢数字（位取り記数法の1桁漢数字）→半角数字の変換マッピング
-# 「一二三」→「123」のような数列表記の変換に使用する
-# 「百二十三」のような命数法の漢数字は対象外（十・百・千・万 等は含めない）
-__KANJI_TO_DIGIT_MAP: dict[str, str] = {
-    "一": "1",
-    "二": "2",
-    "三": "3",
-    "四": "4",
-    "五": "5",
-    "六": "6",
-    "七": "7",
-    "八": "8",
-    "九": "9",
-    "〇": "0",  # U+3007 IDEOGRAPHIC NUMBER ZERO
-}
 # str.translate() 用の漢数字→半角数字変換テーブル
 __KANJI_TO_DIGIT_TABLE = str.maketrans("一二三四五六七八九〇", "1234567890")
 # 「使用可否」「可否一覧」「○: 可」のように、行頭の丸を箇条書きではなく可否判定の「マル」として読む見出し・凡例を検出するパターン
 __ACCEPTANCE_LIST_HEADING_PATTERN = re.compile(
     r"(?m)(?:^[^\r\n]*可否(?:一覧|リスト|表|判定|確認|状況|まとめ)?[ \t\u3000]*[:：]?[ \t\u3000]*\r?$|○[ \t\u3000]*[:：=][ \t\u3000]*(?:使用)?可)"
-)
-# 漢数字のゼロ（〇 U+3007）の表記揺れ文字
-# 丸系の Unicode 文字が漢数字のゼロの代わりに使われることがある
-# バリエーションセレクタ (U+FE0E text style / U+FE0F emoji style) 付きも対応する
-__ZERO_VARIANT_REPLACEMENTS: tuple[tuple[str, str], ...] = (
-    # ○ (U+25CB WHITE CIRCLE): 漢数字のゼロとして最もよく誤用される
-    ("○\ufe0f", "〇"),
-    ("○\ufe0e", "〇"),
-    ("○", "〇"),
-    # ◯ (U+25EF LARGE CIRCLE): ○ の大きい版、同様に誤用される
-    ("◯\ufe0f", "〇"),
-    ("◯\ufe0e", "〇"),
-    ("◯", "〇"),
-    # ⭕ (U+2B55 HEAVY LARGE CIRCLE): 絵文字の丸
-    ("⭕\ufe0f", "〇"),
-    ("⭕\ufe0e", "〇"),
-    ("⭕", "〇"),
-    # ⚪ (U+26AA MEDIUM WHITE CIRCLE): 絵文字の白丸
-    ("⚪\ufe0f", "〇"),
-    ("⚪\ufe0e", "〇"),
-    ("⚪", "〇"),
 )
 # 数字間のカタカナ長音記号「ー」をハイフンに変換するパターン
 # 漢数字・半角数字の間にある「ー」を検出する（lookahead で次の文字を消費しない）
@@ -1099,10 +1024,10 @@ __BUILDING_NAME_PATTERN = re.compile(
     r")"
 )
 # 号室パターン（暗黙的）: カタカナの直後の3桁以上の数字（号室/号なし）
-# 「石田ハイツ101」のようにカタカナ建物名の直後に部屋番号が来るケース
+# 「○○ハイツ101」のようにカタカナ建物名の直後に部屋番号が来るケース
 # 漢字の直後は除外する（「西暦2024」「漢字100kg」のような誤マッチを防ぐ）
 # 中黒「・」はカタカナのブロックにあるが語の区切りなので、「東京・2024年」の数字を部屋番号として読まないよう除外する
-## 「石田ハイツ101・102」のように部屋番号を中黒で並べた列挙は、建物名に続く1つのまとまりとして扱う
+## 「○○ハイツ101・102」のように部屋番号を中黒で並べた列挙は、建物名に続く1つのまとまりとして扱う
 # 鉄道車両の形式記号 (「モハ」「クハ」「キハ」「クモハ」「スハネフ」) を検出する
 ## 車両の種類を表す「ク」「モ」「サ」「キ」や重さの「オ」「ス」「マ」「カ」「ナ」と、等級や設備の「ハ」「ロ」「ネ」「シ」「フ」などを組み合わせた記号
 __RAILWAY_CAR_TYPE = r"(?<![ァ-ヴー])[クモサキオスマカナ]{0,2}[ハロネシユニフ]{1,3}"
@@ -1139,7 +1064,7 @@ __FLOOR_OR_CAPACITANCE_RANGE_PATTERN = re.compile(
     r"(?<![A-Za-z0-9.])(?P<start>[0-9]+(?:\.[0-9]+)?)(?P<start_unit>[ \t]*F)?[ \t]*[-−〜～~][ \t]*"
     r"(?P<end>[0-9]+(?:\.[0-9]+)?)(?(start_unit)(?:[ \t]*F)?|[ \t]*F)(?![A-Za-z0-9]|\.\d)"
 )
-# フリースレッド Python の版番号接尾辞 (「Python 3.13t」「CPython 3.14t」) を検出し、末尾の t を「トン」ではなく「ティー」と読むパターン
+# フリースレッド Python のバージョン番号接尾辞 (「Python 3.13t」「CPython 3.14t」) を検出し、末尾の t を「トン」ではなく「ティー」と読むパターン
 __SOFTWARE_VERSION_SUFFIX_PATTERN = re.compile(
     r"(?i:\b(?:Python|CPython|PyPy))[ \t\u3000]+[0-9]+(?:\.[0-9]+)+(?P<suffix>t)(?![A-Za-z0-9])"
 )
@@ -1351,12 +1276,6 @@ __COMPACT_DURATION_PATTERN = re.compile(
     r"(?P<duration>(?:\d+(?:\.\d+)?[dDhHmMsS])(?:\d+(?:\.\d+)?[dDhHmMsS]){1,})"
     r"(?![A-Za-z0-9/])"
 )
-__COMPACT_DURATION_UNIT_MAP = {
-    "d": "日",
-    "h": "時間",
-    "m": "分",
-    "s": "秒",
-}
 # 温度と角度の度数表記を単位変換の前に「度」へ畳む
 # `℃` / `℉` は NFKC で `°C` / `°F` に分解されるため、記号置換だけだと ASCII 入力と同じ漏れ方をする
 __DEGREE_UNIT_PATTERN = re.compile(
@@ -1559,8 +1478,6 @@ __CHEMICAL_FORMULA_YOMI_MAP: dict[str, str] = {
     "KOH": "ケーオーエイチ",
     "NaHCO3": "エヌエーエイチシーオースリー",
 }
-# 化学式で使われる Unicode 下付き数字 (₀〜₉) を ASCII 数字へ変換するテーブル
-__CHEMICAL_SUBSCRIPT_TABLE = str.maketrans("₀₁₂₃₄₅₆₇₈₉", "0123456789")
 # IUPAC の元素記号 (先頭の大文字と任意の小文字で元素の境界を決める)
 __CHEMICAL_ELEMENTS = frozenset(
     (
@@ -1570,6 +1487,8 @@ __CHEMICAL_ELEMENTS = frozenset(
         "Rf Db Sg Bh Hs Mt Ds Rg Cn Nh Fl Mc Lv Ts Og"
     ).split()
 )
+# 化学式で使われる Unicode 下付き数字 (₀〜₉) を ASCII 数字へ変換するテーブル
+__CHEMICAL_SUBSCRIPT_TABLE = str.maketrans("₀₁₂₃₄₅₆₇₈₉", "0123456789")
 # 元素記号・添字・括弧グループからなる化学式候補 (「H₂O」「Ca(OH)2」「Fe2O3」など) を検出するパターン
 __CHEMICAL_FORMULA_CANDIDATE_PATTERN = re.compile(
     r"(?<![A-Za-z0-9₀-₉])(?:[A-Z][a-z]?[0-9₀-₉]{0,3}|"
@@ -1610,15 +1529,15 @@ __DOTTED_IDENTIFIER_PATTERN = re.compile(
 __CAMEL_CASE_BOUNDARY_PATTERN = re.compile(
     r"(?<=[a-z])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])"
 )
-# CamelCase・PascalCase・ハイフン付き型番を詳細抽出の転写区間候補として検出するパターン
+# CamelCase・PascalCase・ハイフン付き型番を詳細抽出のカタカナ変換区間候補として検出するパターン
 __ENGLISH_IDENTIFIER_DETAIL_PATTERN = re.compile(
     r"(?<![A-Za-z0-9])(?:[A-Za-z]*[a-z][A-Z][A-Za-z]+|[A-Z]{2,}[a-z][A-Za-z]*|[A-Za-z]+[0-9]+(?:-[A-Za-z0-9]+)+)(?![A-Za-z0-9])"
 )
-# マクロン付き母音を含むローマ字語 (「Tōkyō」「Ōsaka」など) を詳細抽出の転写区間候補として検出するパターン
+# マクロン付き母音を含むローマ字語 (「Tōkyō」「Ōsaka」など) を詳細抽出のカタカナ変換区間候補として検出するパターン
 __MACRON_WORD_PATTERN = re.compile(
     r"[A-Za-zāīūēōĀĪŪĒŌ\u0304]*[āīūēōĀĪŪĒŌ\u0304][A-Za-zāīūēōĀĪŪĒŌ\u0304]*"
 )
-# 敬称の略記に英字名が直接続く表記 (「Mr.Smith」「Dr.Watson」など) を詳細抽出の転写区間候補として検出するパターン
+# 敬称の略記に英字名が直接続く表記 (「Mr.Smith」「Dr.Watson」など) を詳細抽出のカタカナ変換区間候補として検出するパターン
 __TITLE_PREFIXED_WORD_PATTERN = re.compile(
     r"(?<![A-Za-z0-9])(?:Mrs|Mr|Ms|Mx|Dr|Esq|Jr|Sr)\.[A-Za-z]+(?![A-Za-z0-9])"
 )
@@ -1693,11 +1612,11 @@ __IRODORI_DECIMAL_WITH_DAY_PATTERN = re.compile(
 __DECIMAL_ELLIPSIS_PATTERN = re.compile(r"(?<![\d.])(\d+\.\d+)(?:…|\.{3})(?![\d.])")
 # 小数直後の三点リーダーを一時的に保持する仮置き文字
 __DECIMAL_ELLIPSIS_PLACEHOLDER = "\ue018"
-# 半角の空白を削除する前に、転写後も英字のまま残った単語どうしの境界を保持する仮置き文字
+# 半角の空白を削除する前に、カタカナ変換後も英字のまま残った単語どうしの境界を保持する仮置き文字
 __ENGLISH_WORD_SPACE_PLACEHOLDER = "\ue019"
-# 転写後も英字のまま残った単語どうしの間の半角空白・タブを検出するパターン
+# カタカナ変換後も英字のまま残った単語どうしの間の半角空白・タブを検出するパターン
 __ENGLISH_WORD_SPACE_PATTERN = re.compile(r"(?<=[A-Za-z])[ \t]+(?=[A-Za-z])")
-# 「6.2.1」「4.0.5」のように「.」で3つ以上に区切り、すべての項が先頭にゼロのない1〜2桁の節番号や版番号を検出する
+# 「6.2.1」「4.0.5」のように「.」で3つ以上に区切り、すべての項が先頭にゼロのない1〜2桁の節番号やバージョン番号を検出する
 ## 「1.02.003」のようにゼロ埋めを含む識別子は、各項を整数として読み替えない
 __DOTTED_NUMBER_PATTERN = re.compile(
     r"(?<![\d.])(?:0|[1-9]\d?)(?:\.(?:0|[1-9]\d?)){2,}(?!\.?\d)"
@@ -1873,7 +1792,7 @@ __GREEK_TEXT_CLEANUP_CHAR_CLASS = r"\u0370-\u03FF\u1F00-\u1FFF"
 ## 範囲はブロック単位なので、U+0378・U+0382 (ギリシャ文字) や U+2EBE1 以降 (CJK 拡張) のような未割り当てのコードポイントも含む
 ## BERT のトークナイザーは一般カテゴリが C の文字を捨てる (transformers の BasicTokenizer._clean_text()) 一方、pyopenjtalk は読めない文字に「'」の音素を割り当てる
 ## 残すと word2ph の要素数が BERT のトークン数より多くなり、BERT の特徴量を音素ごとに展開するところで IndexError などになる
-## 未割り当てかどうかは Python の unicodedata の版で変わり、トークナイザーも同じ unicodedata で判定するので、固定の表にせず実行時に求める
+## 未割り当てかどうかは Python の unicodedata のバージョンで変わり、トークナイザーも同じ unicodedata で判定するので、固定の表にせず実行時に求める
 ## 残す範囲は第3面 (U+3FFFF) までにしかないので、そこまでを調べる
 __UNREADABLE_CODE_POINTS_IN_CLEANUP_RANGES = frozenset(
     code_point
@@ -1939,15 +1858,16 @@ __PUNCTUATION_CLEANUP_PATTERN = re.compile(
 )
 # 解析用テキストで、音素用の「,」「.」へ置き換えずに残す句読点
 ## pyopenjtalk は漢数字や数字の直後の半角「,」「.」を桁区切りや小数点として読むので、形態素解析には「、」「。」のまま渡す
+## 辞書が引用と法人略記を識別できるように、括弧の種類も保つ
 __ANALYSIS_PUNCTUATION_MAP = {
-    symbol: {",": "、", ".": "。"}.get(replacement, replacement)
-    for symbol, replacement in __SYMBOL_REPLACE_MAP.items()
+    **{
+        symbol: {",": "、", ".": "。"}.get(replacement, replacement)
+        for symbol, replacement in __SYMBOL_REPLACE_MAP.items()
+    },
+    **{symbol: symbol for symbol in "「」『』〈〉《》【】[]"},
+    "(": "（",
+    ")": "）",
 }
-# 辞書が引用と法人略記を識別できるように、括弧の種類を保つ
-__ANALYSIS_PUNCTUATION_MAP.update(
-    {symbol: symbol for symbol in "「」『』〈〉《》【】[]"}
-)
-__ANALYSIS_PUNCTUATION_MAP.update({"(": "（", ")": "）"})
 # 解析用テキストで、数と数の間にある中黒を検出する
 ## 「1・2年生」の数を並べる区切りは休止なしに読み、「〇・五％」の縦書きの小数点は小数として読むことを、コアが前後の数と単位から決める
 ## 「統一・一本化」のように漢字の語の一部になっている漢数字の後の中黒は、数の間の中黒にしない
@@ -2233,7 +2153,7 @@ def normalize_text(
         text, kana=False, digit=True, ascii=True, ignore="\u3000"
     )  # 全角スペースは変換しない
 
-    # 小数に続く省略の点を、小数点や版番号の区切りから分離する
+    # 小数に続く省略の点を、小数点やバージョン番号の区切りから分離する
     if __DECIMAL_ELLIPSIS_PATTERN.search(text) is not None:
         address_spans = [
             (address.start(), end)
@@ -2334,7 +2254,7 @@ def normalize_text(
     # 半角数字に変換されてしまう）
     text = __normalize_kanji_and_separators(text)
 
-    # 電話番号の前の独立した「問　03・5436・9600」は「問」を「トイ」へ変換し、問い合わせ見出しの読みを固定
+    # 「問　03・1234・5678」のように電話番号の直前にある独立した「問」を「トイ」へ変換し、問い合わせ見出しの読みを固定
     text = re.sub(
         r"(?<!\S)問(?=\u3000+(?:TEL|☎)?0[0-9]{1,3}[-・.−ー][0-9]{2,4}[-・.−ー][0-9]{4}(?![0-9]))",
         "トイ",
@@ -2344,6 +2264,16 @@ def normalize_text(
     # 漢数字の数列表記処理後、NFKC の前に「Ⅱ」を「二」、「Ⅷ」を「八」へ変換
     ## 図番号などの「Ⅱ‐四十二」は、項目間の区切りも「の」と読む
     def convert_roman_numeral(match: re.Match[str]) -> str:
+        ROMAN_NUMERAL_VALUES = {
+            "I": 1,
+            "V": 5,
+            "X": 10,
+            "L": 50,
+            "C": 100,
+            "D": 500,
+            "M": 1000,
+        }
+
         # 「ⅰC」「Core ⅰ7-12700K」「SH九百一ⅰC」のⅰは保持し、後段の NFKC で英字の i へ変換
         if match.group(1).islower() is True and (
             re.search(r"[A-Za-z0-9]$", text[: match.start()]) is not None
@@ -2353,7 +2283,7 @@ def normalize_text(
             return match.group()
         # 「ⅩⅪ」「ⅩⅫ」は「XXI」「XXII」へ展開し、単文字の値から21と22を計算
         values = [
-            __ROMAN_NUMERAL_VALUES[character]
+            ROMAN_NUMERAL_VALUES[character]
             for character in unicodedata.normalize("NFKC", match.group(1)).upper()
         ]
         # 「ⅩⅠⅠⅠ」は13、「ⅩⅬ」は小さい数を引いて40と計算し、一つの漢数字へ変換
@@ -2654,7 +2584,7 @@ def normalize_text(
             # 中黒を含む文だけを切り出し、置換前後の解析を文内の座標で比較する
             positions = iter(word_positions)
             position = next(positions, len(res))
-            # 小数や版番号に含まれるピリオドは文内に保つ
+            # 小数やバージョン番号に含まれるピリオドは文内に保つ
             for sentence in re.finditer(
                 r"[^\r\n]+?(?:[。！？!?]|\.(?![A-Za-z0-9])|(?=[\r\n]|$))", res
             ):
@@ -2914,7 +2844,7 @@ def __normalize_kanji_and_separators(text: str) -> str:
       3. 漢数字の数列表記を半角数字に変換（ハイフン区切りチェーン or 10文字以上連続のみ）
       4. 〇と非ゼロ漢数字が連続する位取り表記を半角数字に変換
       5. 数値変換されずに残った〇を「マル」に変換
-         （〇〇電鉄→マルマル電鉄、ぶっ〇せ→ぶっマルせ 等のふせ字・伏せ字に対応）
+         （〇〇電鉄→マルマル電鉄 等の伏せ字に対応）
 
     Args:
         text (str): 正規化するテキスト
@@ -2959,9 +2889,25 @@ def __normalize_kanji_and_separators(text: str) -> str:
                 str: 漢数字を半角数字へ変換したチェーン文字列
             """
 
+            # 漢数字（位取り記数法の1桁漢数字）→半角数字の変換マッピング
+            # 「一二三」→「123」のような数列表記の変換に使用する
+            # 「百二十三」のような命数法の漢数字は対象外（十・百・千・万 等は含めない）
+            KANJI_TO_DIGIT_MAP: dict[str, str] = {
+                "一": "1",
+                "二": "2",
+                "三": "3",
+                "四": "4",
+                "五": "5",
+                "六": "6",
+                "七": "7",
+                "八": "8",
+                "九": "9",
+                "〇": "0",  # U+3007 IDEOGRAPHIC NUMBER ZERO
+            }
+
             chain = match.group()
             # 漢数字が含まれていない場合（全て半角数字 + ハイフンのチェーン）はそのまま返す
-            if not any(char in __KANJI_TO_DIGIT_MAP for char in chain):
+            if not any(char in KANJI_TO_DIGIT_MAP for char in chain):
                 return chain
             return chain.translate(__KANJI_TO_DIGIT_TABLE)
 
@@ -2984,9 +2930,31 @@ def __normalize_kanji_and_separators(text: str) -> str:
 
         return text
 
+    # 漢数字のゼロ（〇 U+3007）の表記揺れとなる文字
+    # 丸系の Unicode 文字が漢数字のゼロの代わりに使用されることがある
+    # バリエーションセレクタ (U+FE0E text style / U+FE0F emoji style) 付きにも対応する
+    ZERO_VARIANT_REPLACEMENTS: tuple[tuple[str, str], ...] = (
+        # ○ (U+25CB WHITE CIRCLE): 漢数字のゼロとして最もよく誤用される
+        ("○\ufe0f", "〇"),
+        ("○\ufe0e", "〇"),
+        ("○", "〇"),
+        # ◯ (U+25EF LARGE CIRCLE): ○ の大きい記号で、同様に誤用される
+        ("◯\ufe0f", "〇"),
+        ("◯\ufe0e", "〇"),
+        ("◯", "〇"),
+        # ⭕ (U+2B55 HEAVY LARGE CIRCLE): 絵文字の丸
+        ("⭕\ufe0f", "〇"),
+        ("⭕\ufe0e", "〇"),
+        ("⭕", "〇"),
+        # ⚪ (U+26AA MEDIUM WHITE CIRCLE): 絵文字の白丸
+        ("⚪\ufe0f", "〇"),
+        ("⚪\ufe0e", "〇"),
+        ("⚪", "〇"),
+    )
+
     # 行頭の白丸に漢数字で始まる語が密着する箇条書きを検出する
     ## 番号や数量を表すゼロ、伏せ字、正誤のマルとして使う白丸は後段に渡す
-    compact_bullet_pattern = (
+    COMPACT_BULLET_PATTERN = (
         r"(?m)^([ \t\u3000]*)[○◯][\ufe0e\ufe0f]?(?=[一二三四五六七八九][一-龯])"
         r"(?![一二三四五六七八九][一二三四五六七八九十百千万億兆])"
     )
@@ -3002,7 +2970,7 @@ def __normalize_kanji_and_separators(text: str) -> str:
         )
         if follows_acceptance_heading is True or has_acceptance_context is True:
             # 「○一般」の白丸は、後続の漢数字とつながって桁読みになる前に「マル」と読む
-            blocks[index] = re.sub(compact_bullet_pattern, r"\1マル", block)
+            blocks[index] = re.sub(COMPACT_BULLET_PATTERN, r"\1マル", block)
         else:
             # 通常の箇条書きから行頭の白丸を除く
             without_bullets = re.sub(
@@ -3010,7 +2978,7 @@ def __normalize_kanji_and_separators(text: str) -> str:
                 "",
                 block,
             )
-            blocks[index] = re.sub(compact_bullet_pattern, "", without_bullets)
+            blocks[index] = re.sub(COMPACT_BULLET_PATTERN, "", without_bullets)
         # 見出しだけのブロックから直後のブロックへ可否の文脈を引き継ぐ
         follows_acceptance_heading = (
             __ACCEPTANCE_LIST_HEADING_PATTERN.search(block) is not None
@@ -3026,7 +2994,7 @@ def __normalize_kanji_and_separators(text: str) -> str:
     # ○ (U+25CB), ◯ (U+25EF), ⭕ (U+2B55), ⚪ (U+26AA) 等の丸系 Unicode 文字が
     # 漢数字のゼロの代わりに使われることがある
     # バリエーションセレクタ付き（⚪︎, ⭕️ 等）も含めて正規化する
-    for old_char, new_char in __ZERO_VARIANT_REPLACEMENTS:
+    for old_char, new_char in ZERO_VARIANT_REPLACEMENTS:
         text = text.replace(old_char, new_char)
 
     # 漢数字に挟まれた「五十九.二」の「.」を「点」へ変換し、句点として扱われて「テン」が読まれなくなるのを防ぐ
@@ -3120,6 +3088,19 @@ def __iter_address_literals(text: str) -> Iterator[tuple[re.Match[str], int]]:
         tuple[re.Match[str], int]: アドレス候補と確定した終了位置
     """
 
+    # URL の末尾の句読点 (「.」「,」) を URL の一部として残すかを判定するための引用符・括弧の対
+    ## 「『https://example.com/a.』」のように URL 全体が直接囲まれている場合は、内側のピリオドやカンマも URL に含める
+    URL_QUOTE_PAIRS = (
+        ("('", "')"),
+        ("（'", "'）"),
+        ("「", "」"),
+        ("『", "』"),
+        ('"', '"'),
+        ("'", "'"),
+        ("(", ")"),
+        ("（", "）"),
+    )
+
     for match in __ADDRESS_LITERAL_PATTERN.finditer(text):
         start, end = match.span()
         if match["url"] is not None:
@@ -3141,7 +3122,7 @@ def __iter_address_literals(text: str) -> Iterator[tuple[re.Match[str], int]]:
                     # 引用符や括弧が URL に直接接して対になるときは、内側の句読点も URL に含める
                     if any(
                         prefix.endswith(opening) and text.startswith(closing, end)
-                        for opening, closing in __URL_QUOTE_PAIRS
+                        for opening, closing in URL_QUOTE_PAIRS
                     ):
                         break
                 else:
@@ -3272,6 +3253,23 @@ def __replace_symbols(
                 )
         return "".join(reading_parts)
 
+    # 元号の英字略記から元号名と元年西暦への対応表 (和暦日付の実在検証にも使う)
+    ERA_ABBREVIATIONS = {
+        "R": ("令和", 2019),
+        "H": ("平成", 1989),
+        "S": ("昭和", 1926),
+        "T": ("大正", 1912),
+        "M": ("明治", 1868),
+    }
+    NUMBER_UNIT_WORD_MAP = {
+        "ct": "カラット",
+        "cal": "カロリー",
+        "ft": "フィート",
+        "lx": "ルクス",
+        "in": "インチ",
+        "kt": "ノット",
+    }
+
     # 顔文字全体を除き、直前と直後が数字の場合だけ連結防止の仮読点を残す
     def remove_kaomoji(match: re.Match[str]) -> str:
         preceding = match.string[match.start() - 1 : match.start()]
@@ -3364,11 +3362,11 @@ def __replace_symbols(
         email = email.replace("%", "パーセント")
         return email.rstrip(",").replace(",,", ",")
 
-    # ピリオド区切りの版番号または節番号を「点」でつないだ読みへ展開する
+    # ピリオド区切りのバージョン番号または節番号を「点」でつないだ読みへ展開する
     ## keep_zero_padding=True では「04」の先頭ゼロも「ゼロ」として読み上げに残す
     def read_dotted_number(number: str, *, keep_zero_padding: bool = False) -> str:
         parts = number.split(".")
-        # 版番号中の0は「レイ」に揺れないよう「ゼロ」で書く
+        # バージョン番号中の0は「レイ」に揺れないよう「ゼロ」で書く
         if keep_zero_padding is True:
             parts = [
                 "ゼロ" * (len(part) - len(part.lstrip("0")))
@@ -3386,7 +3384,7 @@ def __replace_symbols(
             ]
         return "点".join(parts)
 
-    # 見出し付きの版番号 (「Ver.2.1.0」「v1.2.3」「バージョン 2.0.1」) を「バージョン」または「ブイ」と「点」区切りで読む
+    # 見出し付きのバージョン番号 (「Ver.2.1.0」「v1.2.3」「バージョン 2.0.1」) を「バージョン」または「ブイ」と「点」区切りで読む
     def convert_labeled_version(match: re.Match[str]) -> str:
         label = match["label"]
         if label.lower() == "v":
@@ -3395,7 +3393,7 @@ def __replace_symbols(
             label = "バージョン"
         return label + read_dotted_number(match["version"])
 
-    # 見出しのない3項以上のドット区切り番号 (「6.2.1」「4.0.5」) を、和暦・2桁年日付を除外して版番号・節番号として読む
+    # 見出しのない3項以上のドット区切り番号 (「6.2.1」「4.0.5」) を、和暦・2桁年日付を除外してバージョン番号・節番号として読む
     def convert_bare_dotted_number(match: re.Match[str]) -> str:
         number = match.group()
         prefix = match.string[max(0, match.start() - 4) : match.start()].rstrip()
@@ -3471,7 +3469,7 @@ def __replace_symbols(
         address_parts.append(text[previous_address_end:])
         text = "".join(address_parts)
 
-    # 製品名の版番号は、ゼロ埋めを含めて点区切りで読み、製品名との間に空白を残して英単語変換で独立した語として扱う
+    # 製品名のバージョン番号は、ゼロ埋めを含めて点区切りで読み、製品名との間に空白を残して英単語変換で独立した語として扱う
     text = __PRODUCT_VERSION_PATTERN.sub(
         lambda match: (
             match["product"]
@@ -3565,14 +3563,14 @@ def __replace_symbols(
     )
     text = __CURRENCY_MAGNITUDE_PATTERN.sub(convert_currency_magnitude, text)
 
-    # Python の版番号に付く t はフリースレッド版の識別子として読む
+    # Python のバージョン番号に付く t はフリースレッド対応の識別子として読む
     text = __SOFTWARE_VERSION_SUFFIX_PATTERN.sub(
         lambda match: match.group()[:-1] + "ティー", text
     )
     # 映像の解像度とフレームレート (「1080p60」等) の p を「ピー」へ展開する
     text = __VIDEO_MODE_PATTERN.sub(r"\1ピー\2", text)
 
-    # 見出し付き版番号・IPv4 アドレス・裸の3項以上ドット番号を、日付変換より先に優先順で処理する
+    # 見出し付きバージョン番号・IPv4 アドレス・裸の3項以上ドット番号を、日付変換より先に優先順で処理する
     text = __LABELED_DOTTED_VERSION_PATTERN.sub(convert_labeled_version, text)
     text = __IPV4_ADDRESS_PATTERN.sub(convert_ipv4_address, text)
     text = __DOTTED_NUMBER_PATTERN.sub(convert_bare_dotted_number, text)
@@ -3799,7 +3797,7 @@ def __replace_symbols(
         era = match.group(1)  # R/H/S
         year = int(match.group(2))  # 年
         month = int(match.group(3))  # 月
-        era_name, first_year = __ERA_ABBREVIATIONS[era]
+        era_name, first_year = ERA_ABBREVIATIONS[era]
         # 日付にならない値も、各項とピリオドを元の順で読み切る
         if year == 0 or len(match[4]) > 2:
             return __ACRONYM_LETTER_YOMI_MAP[era] + "点".join(match.groups()[1:])
@@ -3815,7 +3813,7 @@ def __replace_symbols(
     text = __WAREKI_PATTERN.sub(convert_wareki, text)
     # 年・年度が明示された略記は、英数の型番に渡す前に元号を補う
     text = __WAREKI_YEAR_PATTERN.sub(
-        lambda match: f"{__ERA_ABBREVIATIONS[match[1]][0]}{match[2]}年{match[3] or ''}",
+        lambda match: f"{ERA_ABBREVIATIONS[match[1]][0]}{match[2]}年{match[3] or ''}",
         text,
     )
     # 修士課程の年次の数は、機種名などに続く英語の数と区別して読む
@@ -4431,10 +4429,10 @@ def __replace_symbols(
 
     # 数の直後の「ct」「in」などの単位記号は、英単語のカタカナ読みより先に単位の読みへ書き換える
     text = __NUMBER_UNIT_WORD_PATTERN.sub(
-        lambda m: m.group(1) + __NUMBER_UNIT_WORD_MAP[m.group(2)], text
+        lambda m: m.group(1) + NUMBER_UNIT_WORD_MAP[m.group(2)], text
     )
 
-    # 数の前の「Ver.」は「バージョン」、点で区切った版番号の前の「v」は「ブイ」と書き、版番号の点を英単語の変換から守る
+    # 数の前の「Ver.」は「バージョン」、点で区切ったバージョン番号の前の「v」は「ブイ」と書き、バージョン番号の点を英単語の変換から守る
     text = __VERSION_ABBREVIATION_PATTERN.sub("バージョン", text)
     text = __VERSION_V_PATTERN.sub("ブイ", text)
 
@@ -5279,10 +5277,16 @@ def __convert_numbers_to_words(text: str) -> str:
     res = __PAGE_UNIT_PATTERN.sub(convert_page_unit, res)
 
     def convert_compact_duration(match: re.Match[str]) -> str:
+        COMPACT_DURATION_UNIT_MAP = {
+            "d": "日",
+            "h": "時間",
+            "m": "分",
+            "s": "秒",
+        }
         duration = match.group("duration")
         parts = re.findall(r"(\d+(?:\.\d+)?)([dDhHmMsS])", duration)
         return "".join(
-            f"{number}{__COMPACT_DURATION_UNIT_MAP[unit.lower()]}"
+            f"{number}{COMPACT_DURATION_UNIT_MAP[unit.lower()]}"
             for number, unit in parts
         )
 
@@ -5365,6 +5369,9 @@ def __convert_english_to_katakana(text: str) -> str:
         else:
             score = sum(scores) / len(scores)
         return score > __english_word_ngram.threshold
+
+    # 辞書に存在しない英単語を一度に C2K へ渡す最大文字数 (超える場合は辞書最長一致または均等に分割する)
+    C2K_UNREGISTERED_INPUT_LIMIT = 16
 
     def try_split_convert(word: str) -> str | None:
         """
@@ -5794,7 +5801,7 @@ def __convert_english_to_katakana(text: str) -> str:
         # （例: "KonoHa" が "kono" + "ha" に分割されて "コノハー" になるのを防ぐ）
         if (
             len(word) >= 4
-            and len(word) <= 2 * __C2K_UNREGISTERED_INPUT_LIMIT
+            and len(word) <= 2 * C2K_UNREGISTERED_INPUT_LIMIT
             and not word.isupper()
             and enable_romaji_c2k is True
             and camel_case_cancelled is False
@@ -5898,12 +5905,12 @@ def __convert_english_to_katakana(text: str) -> str:
 
         # 長い未登録語は復号の途中でも文末と判定されるので、辞書の最長一致を使って区切る
         lowercase_word = word.lower()
-        if len(word) > __C2K_UNREGISTERED_INPUT_LIMIT:
+        if len(word) > C2K_UNREGISTERED_INPUT_LIMIT:
             readings = []
             position = 0
             while position < len(word):
                 dictionary_limit = min(
-                    len(word), position + 2 * __C2K_UNREGISTERED_INPUT_LIMIT
+                    len(word), position + 2 * C2K_UNREGISTERED_INPUT_LIMIT
                 )
                 for end in range(dictionary_limit, position + 3, -1):
                     reading = KATAKANA_MAP.get(lowercase_word[position:end])
@@ -5912,7 +5919,7 @@ def __convert_english_to_katakana(text: str) -> str:
                         position = end
                         break
                 else:
-                    limit = min(len(word), position + __C2K_UNREGISTERED_INPUT_LIMIT)
+                    limit = min(len(word), position + C2K_UNREGISTERED_INPUT_LIMIT)
                     readings.append(
                         convert_english_word_to_katakana(lowercase_word[position:limit])
                     )
@@ -6272,7 +6279,7 @@ def __collect_normalization_details(
         candidates: list[tuple[int, int, NormalizationCategory, int]] = []
         contextual_readings: dict[tuple[int, int], str] = {}
 
-        # 製品名は転写として残し、元の表記を復元する対象を版番号だけにする
+        # 製品名はカタカナ変換区間として残し、元の表記を復元する対象をバージョン番号だけにする
         for match in __PRODUCT_VERSION_PATTERN.finditer(search_text):
             product_start, product_end = match.span("product")
             version_start, version_end = match.span("version")
@@ -6292,7 +6299,7 @@ def __collect_normalization_details(
                 f"{2000 + int(match['year'])}年{int(match['month'])}月"
             )
 
-        # 型名や型引数の転写を保ったまま山括弧の元の記号を復元できるようにする
+        # 型名や型引数のカタカナ変換を保ったまま山括弧の元の記号を復元できるようにする
         type_brackets: set[int] = set()
         for start, end in __iter_generic_type_spans(search_text):
             for position in range(start, end):
@@ -6464,7 +6471,7 @@ def __collect_normalization_details(
             if number is not None:
                 candidates.append((match.start(), number.end(), "number", 25))
 
-        # 「バージョン」「ブイ」と書き換える版の略語と「v」は後ろの版番号まで含める
+        # 「バージョン」「ブイ」と書き換えるバージョンの略語と「v」は後ろのバージョン番号まで含める
         for pattern in (__VERSION_ABBREVIATION_PATTERN, __VERSION_V_PATTERN):
             for match in pattern.finditer(search_text):
                 number = __DETAIL_VERSION_NUMBER_PATTERN.match(search_text, match.end())
